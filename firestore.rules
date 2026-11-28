@@ -2,61 +2,51 @@ rules_version = '2';
 
 // ═══════════════════════════════════════════════════════════════════════
 // AI Career App — Firestore Security Rules
-// PHASE 3 / STAGE 1 — SERVER-AUTHORITATIVE TARGET STATE
+// PHASE 3 — REVISION 4 (final hardening pass; XP architecture unchanged)
 //
-// !!  DEPLOYMENT GATE  !!
-// These rules DENY every client write that awards XP or a reward
-// (users.totalXp / totalGoalsCompleted, the XP ledgers, rewards, quests,
-// achievements, leaderboard). The CURRENT Flutter client still performs
-// those writes itself, so deploying this file BEFORE the trusted XP
-// gateway and the matching Flutter changes ship will stop every user from
-// earning XP. Keep the Phase 1 rules deployed until Stage 2 is live.
+// CHANGES IN REVISION 4 (on top of revision 3)
+//   A. Real calendar-date validation. Goal dates are no longer checked with a
+//      loose "dddd-dd-dd" pattern: months 01-12, per-month day limits and
+//      leap years (2000-2099) are enforced, so 2026-02-30 / 2026-13-01 /
+//      2025-02-29 are rejected. Monthly goals use yyyy-MM with month 01-12.
+//   B. Evidence metadata validation. `metadata` may only contain the keys the
+//      app's writers produce (lessonId, totalLessons, currentLevelTitle,
+//      projectId, totalProjects, currentProjectId, jobId, state, score,
+//      interviewId, offerId) and every value must be a short string (<=200),
+//      a number or a bool. `correct` must be null/absent or a bool.
+//      `recordedAt` must be a real ISO-8601 timestamp (same calendar check).
+//   C. users/{uid}: the `uid` field (when present) must equal the caller on
+//      create and cannot be changed to another value; documents are limited
+//      to 80 fields.
+//   D. copilot_learning_progress/{careerId}: client-writable fields are
+//      type/size validated (completedLessonIds <= 5000 entries, totalLessons
+//      0..100000 or null, short titles/ids, <= 40 fields).
+//   E. copilot_daily_goals: a client can no longer create a goal that already
+//      carries a completedAt value.
+//   F. ai_memory/{uid} and ai_memory/{uid}/**: create/update limited to 80
+//      fields (read/delete unchanged).
 //
-// WHAT CHANGED vs Phase 1
-//   users/{uid}
-//     * totalXp, totalGoalsCompleted, xpPoints: client can no longer change
-//       them (Phase 1 allowed unlimited +3000 / +1 writes).
-//     * create: server-owned counters must be absent or 0 (Phase 1 allowed
-//       a new account to start with up to 3000 XP).
-//     * known profile fields are type/size validated when they change.
-//     * every other field stays client-writable on purpose (see "field
-//       inventory" below) so no legitimate flow breaks.
-//   XP ledgers (copilot_goal_events, copilot_job_offer_events,
-//   copilot_learning_progress/*/events, rewards/*/history)
-//     * XP-bearing rows (quiz, challenge, goal, course project, rewards
-//       history): client create/update/delete denied (server-written).
-//     * ZERO-XP evidence rows (lesson:, project:, jobApplication:,
-//       interview:, jobOffer:) may still be CREATED by the client because the
-//       existing appendCompleted*/appendAppliedJob/recordJobOffer writers do
-//       so; they can never be updated or deleted. (Revision 2 fix: revision 1
-//       denied these and would have broken those flows.)
-//   copilot_learning_progress/{careerId}  (aggregate)
-//     * careerTotalXp, completedCourseEventIds, courseEvidenceIds are
-//       server-owned. Lesson progress fields stay client-writable.
-//   copilot_daily_goals
-//     * isCompleted can no longer be set/flipped by the client; xpReward
-//       stays capped as defence in depth (the server ignores it).
-//   rewards/{uid}, quests/{uid}, achievements/{uid}
-//     * read-only for the owner; all writes server-only.
-//   leaderboard/{board}/entries/{uid}
-//     * read: any signed-in user. create/update: server only.
-//       delete: owner (privacy), harmless because the server re-syncs.
-//   analytics/{uid}
-//     * NEW: owner read, no client writes. Fixes the Phase 1 regression in
-//       which AnalyticsScreen's read of its own doc was default-denied.
+// CARRIED OVER FROM REVISION 3
+//   * copilot_goal_template_events is server-only (owner read).
+//   * saved_jobs / applications create requires the "<uid>_" id prefix and
+//     <= 60 fields (prevents document-id squatting).
+//   * One shared serverOnlyUserSubs() list protects server-written user
+//     subcollections from the catch-all (nested paths stay denied).
+//   * copilot_daily_goals: id "<prefix>_<date>_<index 0-3>" bound to the
+//     `date` field; uid/careerId/date immutable once present; completedAt is
+//     server-owned; isCompleted may only move true -> false.
+//   * XP, rewards, quests, achievements, analytics and leaderboard writes
+//     remain server-only. users.totalXp / totalGoalsCompleted / xpPoints are
+//     server-owned.
 //
-// FIELD INVENTORY — users/{uid} fields written by the client (seen in the
-// audited source): name, city, phone, bio, targetRole, experience, skills,
-// updatedAt (ProfileScreen) and signup fields (name, xpPoints:0, createdAt).
-// Fields written elsewhere but NOT yet confirmed (appliedJobs,
-// completedSteps, dailyStreak, location, email, lastActiveAt, ...) are left
-// client-writable until a repo-wide grep confirms their writers. Only the
-// three XP fields are blocked.
-//
-// WHAT RULES CANNOT DO
-//   Rules alone cannot verify that a learner really completed an activity.
-//   That decision belongs to the trusted backend (Stage 2). These rules make
-//   sure the client cannot bypass it.
+// KNOWN LIMITS (cannot be solved in rules)
+//   * A per-day goal XP cap and goal eligibility (level/phase) need the XP
+//     gateway (server).
+//   * Weekly goals (id date = Monday) and monthly goals (date yyyy-MM) are
+//     allowed to EXIST by these rules, but the current daily XP gateway can
+//     only complete a goal whose date is yyyy-MM-dd within +-1 day of today,
+//     so monthly goals cannot be completed and weekly goals only around
+//     Monday. This needs a gateway change or a UI change (see audit notes).
 // ═══════════════════════════════════════════════════════════════════════
 
 service cloud.firestore {
@@ -67,8 +57,40 @@ service cloud.firestore {
     function isOwner(uid) { return signedIn() && request.auth.uid == uid; }
 
     // Keys whose value changes in this update (unchanged keys are excluded).
+    // Keys that are added or removed are included.
     function changedKeys() {
       return request.resource.data.diff(resource.data).affectedKeys();
+    }
+
+    // ── Small type helpers ────────────────────────────────────────────
+    function isShortString(v, max) { return v is string && v.size() <= max; }
+    function isNullOrShortString(v, max) { return v == null || isShortString(v, max); }
+
+    // ── Calendar validation (no int() parsing; pure regular expressions) ──
+    // yyyy-MM-dd for the years 2000-2099:
+    //   * months 01,03,05,07,08,10,12 -> days 01-31
+    //   * months 04,06,09,11          -> days 01-30
+    //   * month 02                    -> days 01-28, plus 29 only in leap
+    //     years (in 2000-2099 a year is leap exactly when it is divisible by 4)
+    // Returns an UNANCHORED, fully grouped pattern.
+    function ymdPattern() {
+      return '(20[0-9]{2}-((01|03|05|07|08|10|12)-(0[1-9]|[12][0-9]|3[01])|(04|06|09|11)-(0[1-9]|[12][0-9]|30)|02-(0[1-9]|1[0-9]|2[0-8]))|20(00|04|08|12|16|20|24|28|32|36|40|44|48|52|56|60|64|68|72|76|80|84|88|92|96)-02-29)';
+    }
+
+    // Goal dates: yyyy-MM-dd (daily and weekly goals) or yyyy-MM (monthly).
+    function goalDateOk(v) {
+      return v is string
+          && (v.matches('^' + ymdPattern() + '$')
+              || v.matches('^20[0-9]{2}-(0[1-9]|1[0-2])$'));
+    }
+
+    // ISO-8601 date-time as produced by Dart's toIso8601String() and
+    // JavaScript's toISOString(): real calendar date, 00-23 / 00-59 / 00-59,
+    // optional fraction (up to 6 digits), optional Z or +-hh:mm.
+    function isoTimestampOk(v) {
+      return v is string
+          && v.size() <= 40
+          && v.matches('^' + ymdPattern() + 'T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,6})?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])?$');
     }
 
     // ── Server-owned key sets ─────────────────────────────────────────
@@ -77,6 +99,20 @@ service cloud.firestore {
     }
     function lpServerKeys() {
       return ['careerTotalXp', 'completedCourseEventIds', 'courseEvidenceIds'];
+    }
+
+    // Subcollections of users/{uid} that have their own match block above the
+    // catch-all (server-written or partly server-written). The catch-all must
+    // never re-open them. ANY NEW SERVER-WRITTEN user subcollection MUST BE
+    // ADDED HERE (and given its own match block).
+    function serverOnlyUserSubs() {
+      return [
+        'copilot_goal_events',
+        'copilot_goal_template_events',
+        'copilot_job_offer_events',
+        'copilot_learning_progress',
+        'copilot_daily_goals'
+      ];
     }
 
     // ── users: profile validation ─────────────────────────────────────
@@ -102,26 +138,36 @@ service cloud.firestore {
               (d.get('skills', []) is list && d.get('skills', []).size() <= 200));
     }
 
-    function userCreateOk() {
+    // The stored `uid` field (when present) must be the caller's own uid.
+    function userIdentityOk(uid) {
+      return request.resource.data.get('uid', uid) == uid;
+    }
+
+    function userCreateOk(uid) {
       let d = request.resource.data;
       return d.get('totalXp', 0) == 0
           && d.get('totalGoalsCompleted', 0) == 0
           && d.get('xpPoints', 0) == 0
+          && userIdentityOk(uid)
+          && d.keys().size() <= 80
           && profileFieldsOk(d, d.keys());
     }
 
-    function userUpdateOk() {
+    function userUpdateOk(uid) {
       return !changedKeys().hasAny(userServerKeys())
+          && userIdentityOk(uid)
+          && request.resource.data.keys().size() <= 80
           && profileFieldsOk(request.resource.data, changedKeys());
     }
 
     // ── zero-XP evidence events ───────────────────────────────────────
     // Lesson / project / application / interview / job-offer EVIDENCE rows are
-    // still written by the client (appendCompletedLesson, appendCompletedProject,
-    // appendAppliedJob, appendCompletedInterview, recordJobOffer). They carry
-    // NO XP. Anything with xp > 0 (quiz, challenge, goal, course project) is
-    // written only by the trusted backend. The id prefix and eventType must
-    // agree so a zero-XP row cannot squat on an XP-bearing id (quiz:, goal:, ...).
+    // written by the client (appendCompletedLesson, appendCompletedProject,
+    // appendAppliedJob, appendCompletedInterview, recordJobOffer,
+    // recordCareerEvent). They carry NO XP. Anything with xp > 0 (quiz,
+    // challenge, goal, course project) is written only by the trusted backend.
+    // The id prefix and eventType must agree so a zero-XP row cannot squat on
+    // an XP-bearing id (quiz:, goal:, ...).
     // Project XP events created by the trusted gateway use the exact ID
     // `project:<courseId>`, where courseId follows the gateway's canonical
     // `<careerId>_level<N>` or `<careerId>_level<N>_lesson<N>` format.
@@ -131,6 +177,57 @@ service cloud.firestore {
       return eventId.matches(
         '^project:.*_level[0-9]{1,3}(_lesson[0-9]{1,3})?$'
       );
+    }
+
+    // One metadata value: absent, a short string, a number or a bool
+    // (exactly what CopilotFirestoreService._boundedMetadata can produce).
+    function metaValOk(m, k) {
+      return !(k in m)
+          || (m[k] is string && m[k].size() <= 200)
+          || m[k] is number
+          || m[k] is bool;
+    }
+
+    // Only the metadata keys that the existing writers emit.
+    function metadataOk(m) {
+      return m is map
+          && m.keys().hasOnly([
+               'lessonId', 'totalLessons', 'currentLevelTitle',
+               'projectId', 'totalProjects', 'currentProjectId',
+               'jobId', 'state', 'score', 'interviewId', 'offerId'
+             ])
+          && metaValOk(m, 'lessonId')
+          && metaValOk(m, 'totalLessons')
+          && metaValOk(m, 'currentLevelTitle')
+          && metaValOk(m, 'projectId')
+          && metaValOk(m, 'totalProjects')
+          && metaValOk(m, 'currentProjectId')
+          && metaValOk(m, 'jobId')
+          && metaValOk(m, 'state')
+          && metaValOk(m, 'score')
+          && metaValOk(m, 'interviewId')
+          && metaValOk(m, 'offerId');
+    }
+
+    // Shape of every client-written evidence row. These are exactly the
+    // fields the existing writers produce.
+    function evidenceBaseOk(eventId) {
+      let d = request.resource.data;
+      return d.keys().hasOnly([
+               'eventId', 'eventType', 'careerId', 'topic',
+               'correct', 'xp', 'metadata', 'recordedAt'
+             ])
+          && d.get('eventId', eventId) == eventId
+          && (!('topic' in d) || isNullOrShortString(d.topic, 300))
+          && (!('correct' in d) || d.correct == null || d.correct is bool)
+          && metadataOk(d.get('metadata', {}))
+          && isoTimestampOk(d.get('recordedAt', ''));
+    }
+
+    // Events stored under copilot_learning_progress/{careerId}/events must
+    // belong to that career.
+    function evidenceCareerOk(careerId) {
+      return request.resource.data.get('careerId', careerId) == careerId;
     }
 
     // Enforce an exact eventType-to-prefix mapping. This prevents a client
@@ -155,13 +252,79 @@ service cloud.firestore {
           );
     }
 
+    // ── learning-progress aggregate (client-writable part) ───────────
+    function lpFieldsOk(d) {
+      return d.keys().size() <= 40
+          && (!('completedLessonIds' in d) ||
+              (d.completedLessonIds is list && d.completedLessonIds.size() <= 5000))
+          && (!('totalLessons' in d) || d.totalLessons == null ||
+              (d.totalLessons is number && d.totalLessons >= 0 && d.totalLessons <= 100000))
+          && (!('currentLevelTitle' in d) || isNullOrShortString(d.currentLevelTitle, 300))
+          && (!('lastLessonId' in d) || isNullOrShortString(d.lastLessonId, 1500));
+    }
+
     // ── daily goals ───────────────────────────────────────────────────
     function goalXpOk(d) {
       let x = d.get('xpReward', 0);
       return x is number && x >= 0 && x <= 500;
     }
 
-    // ── applications ──────────────────────────────────────────────────
+    // Field validation shared by create and update. Tolerant of legacy
+    // documents that lack optional fields.
+    function goalFieldsOk(d, uid) {
+      return goalXpOk(d)
+          && d.get('uid', uid) == uid
+          && (!('title' in d) ||
+              (d.title is string && d.title.size() >= 1 && d.title.size() <= 300))
+          && (!('careerId' in d) || isShortString(d.careerId, 120))
+          && (!('date' in d) || goalDateOk(d.date))
+          && (!('linkedSkill' in d) || isNullOrShortString(d.linkedSkill, 100))
+          && d.keys().size() <= 30;
+    }
+
+    // Create: id shape "<prefix>_<date>_<index>" with index 0-3 (the gateway
+    // default maxGoalsPerDay is 4 and rejects larger indexes), and the date in
+    // the id must equal the `date` field. All generators in the app
+    // (LocalGoalGeneratorService daily/weekly/monthly and CopilotAIService)
+    // produce this shape. completedAt is server-owned and cannot be pre-set.
+    function goalCreateOk(goalId, uid) {
+      let d = request.resource.data;
+      return goalFieldsOk(d, uid)
+          && ('title' in d)
+          && ('date' in d)
+          && goalDateOk(d.date)
+          && !('completedAt' in d)
+          && goalId.matches('^[A-Za-z0-9_-]{1,170}_' + d.date + '_[0-3]$');
+    }
+
+    // A key that already exists on the stored document cannot be changed or
+    // removed. (Adding it when it is missing is allowed, so older documents
+    // can still be upgraded by saveDailyGoals(careerId: ...).)
+    function lockedKeyUntouched(k) {
+      return !(k in resource.data) || !(k in changedKeys());
+    }
+
+    function goalLockedKeysOk() {
+      return lockedKeyUntouched('uid')
+          && lockedKeyUntouched('careerId')
+          && lockedKeyUntouched('date')
+          && !('completedAt' in changedKeys());
+    }
+
+    // isCompleted may only go true -> false from the client. Completing a
+    // goal (false -> true) is done exclusively by the XP gateway.
+    function goalCompletionChangeOk() {
+      return !('isCompleted' in changedKeys())
+          || (resource.data.get('isCompleted', false) == true
+              && request.resource.data.get('isCompleted', false) == false);
+    }
+
+    // ── saved_jobs / applications ─────────────────────────────────────
+    // Document id convention: "<uid>_<jobId>". Only call after signedIn().
+    function ownedDocId(id) {
+      return id.matches('^' + request.auth.uid + '_.{1,260}$');
+    }
+
     function coverLetterOk(d) {
       let c = d.get('coverLetter', '');
       return c is string && c.size() <= 10000;
@@ -172,8 +335,8 @@ service cloud.firestore {
     // ══════════════════════════════════════════════════════════════════
     match /users/{uid} {
       allow read: if isOwner(uid);
-      allow create: if isOwner(uid) && userCreateOk();
-      allow update: if isOwner(uid) && userUpdateOk();
+      allow create: if isOwner(uid) && userCreateOk(uid);
+      allow update: if isOwner(uid) && userUpdateOk(uid);
       allow delete: if false;      // account deletion runs on the server
 
       // ── XP ledgers: server-written, owner-readable ─────────────────
@@ -182,40 +345,55 @@ service cloud.firestore {
         allow write: if false;
       }
 
+      // Server-only "template claimed on this day" ledger (XP gateway).
+      match /copilot_goal_template_events/{eventId} {
+        allow read: if isOwner(uid);
+        allow write: if false;
+      }
+
       match /copilot_job_offer_events/{eventId} {
         allow read: if isOwner(uid);
-        allow create: if isOwner(uid) && zeroXpEventOk(eventId);
+        allow create: if isOwner(uid)
+          && evidenceBaseOk(eventId)
+          && zeroXpEventOk(eventId);
         allow update, delete: if false;
       }
 
       // Aggregate doc: lesson progress stays client-writable; the XP and
       // course-evidence mirrors are server-owned. The event ledger below
-      // it is server-only.
+      // it accepts only zero-XP evidence creates.
       match /copilot_learning_progress/{careerId} {
         allow read: if isOwner(uid);
         allow create: if isOwner(uid)
-          && !request.resource.data.keys().hasAny(lpServerKeys());
+          && !request.resource.data.keys().hasAny(lpServerKeys())
+          && lpFieldsOk(request.resource.data);
         allow update: if isOwner(uid)
-          && !changedKeys().hasAny(lpServerKeys());
+          && !changedKeys().hasAny(lpServerKeys())
+          && lpFieldsOk(request.resource.data);
         allow delete: if false;
 
         match /events/{eventId} {
           allow read: if isOwner(uid);
-          allow create: if isOwner(uid) && zeroXpEventOk(eventId);
+          allow create: if isOwner(uid)
+            && evidenceBaseOk(eventId)
+            && evidenceCareerOk(careerId)
+            && zeroXpEventOk(eventId);
           allow update, delete: if false;
         }
       }
 
       // Daily goals: the client authors the goal text, but completion
-      // (isCompleted) is decided by the server.
+      // (isCompleted false -> true) and its timestamp are decided by the
+      // XP gateway.
       match /copilot_daily_goals/{goalId} {
         allow read, delete: if isOwner(uid);
         allow create: if isOwner(uid)
-          && goalXpOk(request.resource.data)
+          && goalCreateOk(goalId, uid)
           && request.resource.data.get('isCompleted', false) == false;
         allow update: if isOwner(uid)
-          && goalXpOk(request.resource.data)
-          && !changedKeys().hasAny(['isCompleted']);
+          && goalFieldsOk(request.resource.data, uid)
+          && goalLockedKeysOk()
+          && goalCompletionChangeOk();
       }
 
       // All other user subcollections (copilot/, copilot_progress/,
@@ -223,16 +401,12 @@ service cloud.firestore {
       // copilot_skill_gap_history/ and any not seen in the audited source)
       // keep the previous owner-only behaviour. The protected
       // subcollections above are excluded so OR-ing of rules can never
-      // re-open them. NOTE: data here is non-authoritative; the server must
-      // never derive XP, streaks or rewards from it.
+      // re-open them (this also covers every nested path below them).
+      // NOTE: data here is non-authoritative; the server must never derive
+      // XP, streaks or rewards from it.
       match /{sub}/{docPath=**} {
         allow read, write: if isOwner(uid)
-          && !(sub in [
-            'copilot_goal_events',
-            'copilot_job_offer_events',
-            'copilot_learning_progress',
-            'copilot_daily_goals'
-          ]);
+          && !(sub in serverOnlyUserSubs());
       }
     }
 
@@ -274,13 +448,17 @@ service cloud.firestore {
     }
 
     // ══════════════════════════════════════════════════════════════════
-    // AI MEMORY  ai_memory/{uid}  (non-authoritative summary; unchanged)
+    // AI MEMORY  ai_memory/{uid}  (non-authoritative summary)
     // ══════════════════════════════════════════════════════════════════
     match /ai_memory/{uid} {
-      allow read, write: if isOwner(uid);
+      allow read, delete: if isOwner(uid);
+      allow create, update: if isOwner(uid)
+        && request.resource.data.keys().size() <= 80;
 
       match /{document=**} {
-        allow read, write: if isOwner(uid);
+        allow read, delete: if isOwner(uid);
+        allow create, update: if isOwner(uid)
+          && request.resource.data.keys().size() <= 80;
       }
     }
 
@@ -296,9 +474,10 @@ service cloud.firestore {
     }
 
     // ══════════════════════════════════════════════════════════════════
-    // SAVED JOBS  saved_jobs/{uid_jobId}   (unchanged from Phase 1)
+    // SAVED JOBS  saved_jobs/{uid_jobId}
     //   A get() of a NON-EXISTENT doc has resource == null; the 'uid_'
-    //   prefix check makes the existence probe safe.
+    //   prefix check makes the existence probe safe. Create enforces the
+    //   same prefix, so nobody can pre-create another user's id.
     // ══════════════════════════════════════════════════════════════════
     match /saved_jobs/{savedJobId} {
       allow get: if signedIn() && (
@@ -306,17 +485,19 @@ service cloud.firestore {
         || (resource != null && resource.data.userId == request.auth.uid));
       allow list: if signedIn() && resource.data.userId == request.auth.uid;
       allow create: if signedIn()
-        && request.resource.data.userId == request.auth.uid;
+        && ownedDocId(savedJobId)
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.keys().size() <= 60;
       allow update: if signedIn()
         && resource.data.userId == request.auth.uid
-        && request.resource.data.userId == request.auth.uid;
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.keys().size() <= 60;
       allow delete: if signedIn()
         && resource.data.userId == request.auth.uid;
     }
 
     // ══════════════════════════════════════════════════════════════════
     // APPLICATIONS  applications/{uid_jobId}   (contains PII)
-    //   Phase 3: the cover-letter size limit now also applies to updates.
     // ══════════════════════════════════════════════════════════════════
     match /applications/{applicationId} {
       allow get: if signedIn() && (
@@ -324,11 +505,14 @@ service cloud.firestore {
         || (resource != null && resource.data.userId == request.auth.uid));
       allow list: if signedIn() && resource.data.userId == request.auth.uid;
       allow create: if signedIn()
+        && ownedDocId(applicationId)
         && request.resource.data.userId == request.auth.uid
+        && request.resource.data.keys().size() <= 60
         && coverLetterOk(request.resource.data);
       allow update: if signedIn()
         && resource.data.userId == request.auth.uid
         && request.resource.data.userId == request.auth.uid
+        && request.resource.data.keys().size() <= 60
         && coverLetterOk(request.resource.data);
       allow delete: if signedIn()
         && resource.data.userId == request.auth.uid;

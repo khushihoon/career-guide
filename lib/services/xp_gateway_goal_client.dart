@@ -9,9 +9,17 @@
 // - The server derives the UID from the verified Firebase token and
 //   calculates the XP from its trusted goal template.
 //
+// CHANGE IN THIS REVISION (only addition)
+// - After the server confirms a completed goal, the verified goal is
+//   reported to the reward gateway (RewardGatewayClient.noteGoalCompleted)
+//   so the server-owned streak and goal counters are updated and the
+//   surprise roll has a real goal as proof. That call is best effort and can
+//   never change or fail the goal completion result.
+//
 // Requires the existing project files:
 //   lib/data/courses/course_generator_config.dart
 //   lib/services/backend_auth_headers.dart
+//   lib/services/reward_gateway_client.dart
 //
 // Backend contract:
 //   POST {COURSE_BACKEND_URL}/xp/complete-goal
@@ -28,6 +36,7 @@ import 'package:http/http.dart' as http;
 
 import '../data/courses/course_generator_config.dart';
 import 'backend_auth_headers.dart';
+import 'reward_gateway_client.dart';
 
 class XpGatewayGoalResult {
   const XpGatewayGoalResult({
@@ -232,8 +241,9 @@ class XpGatewayGoalClient {
         );
       }
 
+      final XpGatewayGoalResult parsed;
       try {
-        return XpGatewayGoalResult.fromJson(
+        parsed = XpGatewayGoalResult.fromJson(
           Map<String, dynamic>.from(rawResult),
         );
       } on FormatException {
@@ -241,6 +251,17 @@ class XpGatewayGoalClient {
           'XP service returned an invalid result.',
         );
       }
+
+      // Server-confirmed completion: report it to the reward gateway so the
+      // streak/counters update. Best effort, never affects this result.
+      if (parsed.isCompleted) {
+        RewardGatewayClient.noteGoalCompleted(
+          careerId: safeCareerId,
+          goalId: safeGoalId,
+          awarded: parsed.awarded,
+        );
+      }
+      return parsed;
     }
 
     throw const XpGatewayGoalException(

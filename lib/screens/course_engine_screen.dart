@@ -133,6 +133,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/course_content_data.dart';
 import '../services/copilot_controller.dart';
 import '../services/copilot_provider.dart';
+import '../services/xp_gateway_course_client.dart';
 
 // ── Public entry point ────────────────────────────────────────────────
 
@@ -1450,7 +1451,10 @@ class _CourseEngineScreenState extends State<CourseEngineScreen>
                         final eventId = correct
                             ? 'quiz:${widget.course.id}:$_quizIndex'
                             : 'quiz_miss:${widget.course.id}:$_quizIndex';
-
+                        await XpGatewayCourseClient.rememberSelection(
+                          eventId: eventId,
+                          selectedIndex: _selectedOpt,
+                        );
                         final ok = await _persistCourseEvent(
                           eventId: eventId,
                           xpReward: correct ? q.xpReward : 0,

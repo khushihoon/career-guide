@@ -157,6 +157,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import '../models/copilot_models.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'xp_gateway_goal_client.dart';
+import 'xp_gateway_course_client.dart';
 
 /// Event types supported by the structured career-evidence subcollection.
 class CopilotEventType {
@@ -1347,6 +1348,14 @@ class CopilotFirestoreService {
   ///
   /// Firestore remains the SOLE XP authority. Callers must not add XP
   /// logic of their own based on this result.
+    /// Persists ONE course learning event through the trusted XP gateway.
+  ///
+  /// Returns true when THIS call newly recorded the event on the server,
+  /// false when it already existed or the server permanently rejected it
+  /// (no XP, the lesson continues). THROWS on transient failures so the
+  /// screen's offline queue retries. [xpReward] and [correct] are ignored:
+  /// the server validates the learner's answer against its own curriculum
+  /// and decides correctness and XP.
   static Future<bool> recordCourseEvent(
     String uid, {
     required String careerId,
@@ -1358,73 +1367,16 @@ class CopilotFirestoreService {
   }) async {
     if (careerId.isEmpty || eventId.isEmpty) return false;
 
-    final safeCareerId = _safeId(careerId);
-    final safeEventId = _safeId(eventId);
-    if (safeCareerId.isEmpty || safeEventId.isEmpty) return false;
+    final current = _auth.currentUser;
+    if (current == null || current.uid != uid) {
+      throw const XpGatewayCourseException('Please sign in again.');
+    }
 
-    final learningRef = _learningProgressDoc(uid, safeCareerId);
-    final userRef = _userDoc(uid);
-    final safeXpReward = xpReward < 0 ? 0 : xpReward;
-    final eventRef = _eventDoc(uid, safeCareerId, safeEventId);
-
-    final resolvedEventType = eventType ??
-        (safeEventId.startsWith('quiz:')
-            ? CopilotEventType.quiz
-            : safeEventId.startsWith('challenge:')
-                ? CopilotEventType.challenge
-                : safeEventId.startsWith('project:')
-                    ? CopilotEventType.project
-                    : safeEventId.startsWith('lesson:')
-                        ? CopilotEventType.lesson
-                        : CopilotEventType.topicEvidence);
-
-    return _db.runTransaction<bool>((tx) async {
-      // READ
-      final eventSnap = await tx.get(eventRef);
-      if (eventSnap.exists) return false; // already recorded — no-op
-
-      // WRITE
-      tx.set(eventRef, {
-        'eventId': safeEventId,
-        'eventType': resolvedEventType,
-        'careerId': safeCareerId,
-        'topic': topic,
-        'correct': correct,
-        'xp': safeXpReward,
-        'metadata': const <String, dynamic>{},
-        'recordedAt': DateTime.now().toIso8601String(),
-      });
-
-      tx.set(
-        learningRef,
-        {
-          'careerId': safeCareerId,
-          'completedCourseEventIds': FieldValue.arrayUnion([safeEventId]),
-          'courseEvidenceIds': FieldValue.arrayUnion([safeEventId]),
-          'updatedAt': DateTime.now().toIso8601String(),
-        },
-        SetOptions(merge: true),
-      );
-
-      if (safeXpReward > 0) {
-        tx.set(
-          userRef,
-          {'totalXp': FieldValue.increment(safeXpReward)},
-          SetOptions(merge: true),
-        );
-        tx.set(
-          learningRef,
-          {
-            'careerId': safeCareerId,
-            'careerTotalXp': FieldValue.increment(safeXpReward),
-            'updatedAt': DateTime.now().toIso8601String(),
-          },
-          SetOptions(merge: true),
-        );
-      }
-
-      return true;
-    });
+    final result = await XpGatewayCourseClient.recordForEventId(
+      careerId: careerId,
+      eventId: eventId,
+    );
+    return result?.awarded ?? false;
   }
 
   /// Generic structured career-evidence writer. Reads before writes.

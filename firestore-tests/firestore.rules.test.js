@@ -1,441 +1,706 @@
-// Phase 3 / Stage 1 — rules tests for the SERVER-AUTHORITATIVE target rules.
-//
-// Run with:
-//   firebase emulators:exec --only firestore --project demo-ai-career \
-//     "npm test --prefix firestore-tests"
-//
-// "Server" writes are simulated with env.withSecurityRulesDisabled(), which
-// behaves like the Admin SDK (rules are bypassed).
-//
-// NOTE: tests that used to assert the OLD client-authoritative contract
-// (client may increment totalXp, run the toggleGoal transaction, write
-// leaderboard rows, ...) are deliberately INVERTED here: those operations
-// move to the trusted backend. They are marked "(moved to server)".
-const fs = require('fs');
-const path = require('path');
+'use strict';
+
+// Firestore Emulator tests for /firestore.rules (revision 4).
+// Run from the repository root (see the README block at the bottom of this file).
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { describe, it, before, beforeEach, after } = require('node:test');
 const {
   initializeTestEnvironment,
   assertFails,
   assertSucceeds,
 } = require('@firebase/rules-unit-testing');
 const {
-  doc, getDoc, setDoc, updateDoc, deleteDoc, collection, getDocs, query,
-  where, runTransaction, increment, arrayUnion, serverTimestamp,
+  doc,
+  getDoc,
+  setDoc,
+  updateDoc,
+  deleteDoc,
+  deleteField,
+  collection,
+  query,
+  where,
+  getDocs,
+  arrayUnion,
 } = require('firebase/firestore');
+
+const RULES_PATH = path.resolve(__dirname, '..', 'firestore.rules');
 
 let env;
 
-const db = (uid) => env.authenticatedContext(uid).firestore();
+const alice = () => env.authenticatedContext('alice').firestore();
+const bob = () => env.authenticatedContext('bob').firestore();
 const anon = () => env.unauthenticatedContext().firestore();
-const asServer = (fn) => env.withSecurityRulesDisabled(async (ctx) => fn(ctx.firestore()));
+const seed = (fn) => env.withSecurityRulesDisabled((ctx) => fn(ctx.firestore()));
 
-beforeAll(async () => {
-  env = await initializeTestEnvironment({
-    projectId: 'demo-ai-career',
-    firestore: {
-      rules: fs.readFileSync(path.resolve(__dirname, '..', 'firestore.rules'), 'utf8'),
-    },
-  });
+const TODAY = '2026-11-19';
+const gid = (date, idx = 0, prefix = 'software_engineer_se_f_01') => `${prefix}_${date}_${idx}`;
+const GOAL_ID = gid(TODAY);
+const ISO_NOW = () => new Date().toISOString();
+
+const goal = (over = {}) => ({
+  id: GOAL_ID,
+  uid: 'alice',
+  title: '🌱 Start small — Practice one exercise',
+  category: 'Practice',
+  date: TODAY,
+  isCompleted: false,
+  xpReward: 15,
+  linkedSkill: 'Programming Fundamentals',
+  careerId: 'software_engineer',
+  ...over,
 });
 
-afterAll(async () => { await env.cleanup(); });
-
-beforeEach(async () => {
-  await env.clearFirestore();
-  await asServer(async (a) => {
-    await setDoc(doc(a, 'users/alice'), { name: 'Alice', bio: '', totalXp: 100, totalGoalsCompleted: 0 });
-    await setDoc(doc(a, 'users/bob'), { name: 'Bob', totalXp: 0 });
-    await setDoc(doc(a, 'rewards/alice'), {
-      streakShieldCount: 1, claimedMilestoneIds: ['streak_3'], dailyBoxClaimedOn: '2026_11_9',
-    });
-    await setDoc(doc(a, 'quests/alice'), { daily: [], weekly: [], monthly: [], claimedQuestIds: ['q1'] });
-    await setDoc(doc(a, 'achievements/alice'), { unlocked: [{ id: 'first_goal', unlockedAt: 1 }], inProgress: [] });
-    await setDoc(doc(a, 'analytics/alice'), { weeklyXp: [], totalGoalsCompleted: 3 });
-    await setDoc(doc(a, 'ai_memory/alice'), { xp: 100 });
-    await setDoc(doc(a, 'users/alice/copilot_daily_goals/g1'), { id: 'g1', xpReward: 20, isCompleted: false });
-    await setDoc(doc(a, 'users/alice/copilot_daily_goals/g_done'), { id: 'g_done', xpReward: 20, isCompleted: true });
-    await setDoc(doc(a, 'users/alice/copilot_goal_events/goal:g0'), { xp: 20, eventType: 'goal' });
-    await setDoc(doc(a, 'users/alice/copilot_job_offer_events/jobOffer:o1'), { xp: 0 });
-    await setDoc(doc(a, 'users/alice/copilot_learning_progress/software_engineer'), {
-      careerId: 'software_engineer', careerTotalXp: 10, completedLessonIds: ['l0'],
-    });
-    await setDoc(doc(a, 'users/alice/copilot_learning_progress/software_engineer/events/quiz:c1:0'), { xp: 10 });
-    await setDoc(doc(a, 'users/alice/copilot_progress/p1'), { xpEarned: 5 });
-    await setDoc(doc(a, 'rewards/alice/history/dailybox_2026_11_9'), { xpAmount: 20 });
-    await setDoc(doc(a, 'saved_jobs/alice_job1'), { userId: 'alice', jobId: 'job1' });
-    await setDoc(doc(a, 'applications/alice_job1'), { userId: 'alice', jobId: 'job1', coverLetter: 'hi' });
-    await setDoc(doc(a, 'leaderboard/global/entries/alice'), { displayName: 'Alice', totalXp: 100, level: 1, weeklyXp: 10 });
-    await setDoc(doc(a, 'leaderboard/global/entries/bob'), { displayName: 'Bob', totalXp: 0, level: 1, weeklyXp: 0 });
-  });
+const evidence = (over = {}) => ({
+  eventId: 'lesson:l1',
+  eventType: 'lesson',
+  careerId: 'software_engineer',
+  topic: 'Level 1',
+  correct: null,
+  xp: 0,
+  metadata: { lessonId: 'l1' },
+  recordedAt: ISO_NOW(),
+  ...over,
 });
 
-describe('authentication and ownership', () => {
-  test('anonymous cannot read or write user data', async () => {
-    await assertFails(getDoc(doc(anon(), 'users/alice')));
-    await assertFails(setDoc(doc(anon(), 'users/alice'), { name: 'x' }));
-    await assertFails(getDoc(doc(anon(), 'leaderboard/global/entries/alice')));
-    await assertFails(getDoc(doc(anon(), 'analytics/alice')));
+const profile = (over = {}) => ({
+  uid: 'alice',
+  name: 'Alice',
+  email: 'alice@example.com',
+  phone: '+910000000000',
+  city: 'Pune',
+  bio: '',
+  skills: [],
+  appliedJobs: 0,
+  completedSteps: 0,
+  xpPoints: 0,
+  createdAt: new Date(),
+  updatedAt: new Date(),
+  ...over,
+});
+
+const manyFields = (n, prefix = 'f') => {
+  const o = {};
+  for (let i = 0; i < n; i += 1) o[`${prefix}${i}`] = i;
+  return o;
+};
+
+describe('firestore.rules', () => {
+  before(async () => {
+    env = await initializeTestEnvironment({
+      projectId: 'demo-career-guide',
+      firestore: { rules: fs.readFileSync(RULES_PATH, 'utf8') },
+    });
   });
 
-  test.each([
-    'users/alice', 'rewards/alice', 'quests/alice', 'achievements/alice',
-    'analytics/alice', 'ai_memory/alice', 'applications/alice_job1',
-    'saved_jobs/alice_job1', 'users/alice/copilot_daily_goals/g1',
-    'users/alice/copilot_goal_events/goal:g0',
-    'users/alice/copilot_learning_progress/software_engineer/events/quiz:c1:0',
-    'rewards/alice/history/dailybox_2026_11_9',
-  ])('bob cannot read %s', async (p) => {
-    await assertFails(getDoc(doc(db('bob'), p)));
+  after(async () => {
+    await env.cleanup();
   });
 
-  test('owner can read own documents (incl. analytics, ledgers, history)', async () => {
-    for (const p of [
-      'users/alice', 'rewards/alice', 'quests/alice', 'achievements/alice',
-      'analytics/alice', 'rewards/alice/history/dailybox_2026_11_9',
-      'users/alice/copilot_goal_events/goal:g0',
-      'users/alice/copilot_job_offer_events/jobOffer:o1',
-      'users/alice/copilot_learning_progress/software_engineer/events/quiz:c1:0',
-    ]) {
-      await assertSucceeds(getDoc(doc(db('alice'), p)));
+  beforeEach(async () => {
+    await env.clearFirestore();
+  });
+
+  // ────────────────────────────────────────────────────────────────────
+  describe('users/{uid}', () => {
+    it('owner can create a profile with xpPoints 0', async () => {
+      await assertSucceeds(setDoc(doc(alice(), 'users/alice'), profile()));
+    });
+
+    it('a profile without a uid field is still accepted (legacy documents)', async () => {
+      const p = profile();
+      delete p.uid;
+      await assertSucceeds(setDoc(doc(alice(), 'users/alice'), p));
+    });
+
+    it('owner cannot create a profile with starting XP', async () => {
+      await assertFails(setDoc(doc(alice(), 'users/alice'), profile({ totalXp: 50 })));
+      await assertFails(setDoc(doc(alice(), 'users/alice'), profile({ xpPoints: 3000 })));
+      await assertFails(
+        setDoc(doc(alice(), 'users/alice'), profile({ totalGoalsCompleted: 5 }))
+      );
+    });
+
+    it("cannot create another user's profile", async () => {
+      await assertFails(setDoc(doc(bob(), 'users/alice'), profile()));
+    });
+
+    it('the stored uid field cannot be spoofed on create or changed on update', async () => {
+      await assertFails(setDoc(doc(alice(), 'users/alice'), profile({ uid: 'bob' })));
+      await seed((db) => setDoc(doc(db, 'users/alice'), profile()));
+      await assertFails(updateDoc(doc(alice(), 'users/alice'), { uid: 'bob' }));
+    });
+
+    it('owner can update profile fields', async () => {
+      await seed((db) => setDoc(doc(db, 'users/alice'), profile()));
+      await assertSucceeds(updateDoc(doc(alice(), 'users/alice'), { bio: 'Hello', city: 'Delhi' }));
+      await assertSucceeds(updateDoc(doc(alice(), 'users/alice'), { appliedJobs: 3 }));
+    });
+
+    it('owner cannot change server-owned XP fields', async () => {
+      await seed((db) => setDoc(doc(db, 'users/alice'), profile({ totalXp: 100, totalGoalsCompleted: 2 })));
+      await assertFails(updateDoc(doc(alice(), 'users/alice'), { totalXp: 5000 }));
+      await assertFails(updateDoc(doc(alice(), 'users/alice'), { xpPoints: 5000 }));
+      await assertFails(updateDoc(doc(alice(), 'users/alice'), { totalGoalsCompleted: 99 }));
+      await assertFails(updateDoc(doc(alice(), 'users/alice'), { totalXp: deleteField() }));
+    });
+
+    it('oversized profile fields are rejected', async () => {
+      await seed((db) => setDoc(doc(db, 'users/alice'), profile()));
+      await assertFails(updateDoc(doc(alice(), 'users/alice'), { bio: 'x'.repeat(1001) }));
+      await assertFails(updateDoc(doc(alice(), 'users/alice'), { name: 'n'.repeat(101) }));
+    });
+
+    it('the user document is limited to 80 fields', async () => {
+      await assertFails(setDoc(doc(alice(), 'users/alice'), profile(manyFields(90))));
+      await seed((db) => setDoc(doc(db, 'users/alice'), profile()));
+      await assertFails(updateDoc(doc(alice(), 'users/alice'), manyFields(90)));
+    });
+
+    it('other users and anonymous callers cannot read', async () => {
+      await seed((db) => setDoc(doc(db, 'users/alice'), profile()));
+      await assertSucceeds(getDoc(doc(alice(), 'users/alice')));
+      await assertFails(getDoc(doc(bob(), 'users/alice')));
+      await assertFails(getDoc(doc(anon(), 'users/alice')));
+    });
+
+    it('nobody can delete the user document from the client', async () => {
+      await seed((db) => setDoc(doc(db, 'users/alice'), profile()));
+      await assertFails(deleteDoc(doc(alice(), 'users/alice')));
+    });
+  });
+
+  // ────────────────────────────────────────────────────────────────────
+  describe('server-owned goal ledgers', () => {
+    it('copilot_goal_template_events: owner can read, nobody can write or delete', async () => {
+      const p = 'users/alice/copilot_goal_template_events/t1';
+      await seed((db) => setDoc(doc(db, p), { careerId: 'software_engineer', date: TODAY, xp: 15 }));
+      await assertSucceeds(getDoc(doc(alice(), p)));
+      await assertFails(getDoc(doc(bob(), p)));
+      await assertFails(deleteDoc(doc(alice(), p)));
+      await assertFails(updateDoc(doc(alice(), p), { xp: 0 }));
+      await assertFails(
+        setDoc(doc(alice(), 'users/alice/copilot_goal_template_events/t2'), { xp: 15 })
+      );
+    });
+
+    it('copilot_goal_events: owner can read, nobody can write', async () => {
+      const p = 'users/alice/copilot_goal_events/e1';
+      await seed((db) => setDoc(doc(db, p), { xp: 15 }));
+      await assertSucceeds(getDoc(doc(alice(), p)));
+      await assertFails(setDoc(doc(alice(), 'users/alice/copilot_goal_events/e2'), { xp: 15 }));
+      await assertFails(deleteDoc(doc(alice(), p)));
+    });
+  });
+
+  // ────────────────────────────────────────────────────────────────────
+  describe('zero-XP evidence events', () => {
+    const base = 'users/alice/copilot_learning_progress/software_engineer/events';
+
+    it('owner can create valid zero-XP lesson/project/application/interview evidence', async () => {
+      await assertSucceeds(setDoc(doc(alice(), `${base}/lesson:l1`), evidence()));
+      await assertSucceeds(
+        setDoc(
+          doc(alice(), `${base}/project:myproj`),
+          evidence({
+            eventId: 'project:myproj',
+            eventType: 'project',
+            metadata: { projectId: 'myproj', totalProjects: 3, currentProjectId: 'p2' },
+          })
+        )
+      );
+      await assertSucceeds(
+        setDoc(
+          doc(alice(), `${base}/jobApplication:j1`),
+          evidence({
+            eventId: 'jobApplication:j1',
+            eventType: 'jobApplication',
+            metadata: { jobId: 'j1', state: 'applied' },
+          })
+        )
+      );
+      await assertSucceeds(
+        setDoc(
+          doc(alice(), `${base}/interview:i1`),
+          evidence({
+            eventId: 'interview:i1',
+            eventType: 'interview',
+            metadata: { score: 82.5, interviewId: 'i1' },
+          })
+        )
+      );
+    });
+
+    it('job-offer evidence is allowed in copilot_job_offer_events (no careerId)', async () => {
+      const e = evidence({
+        eventId: 'jobOffer:o1',
+        eventType: 'jobOffer',
+        metadata: { offerId: 'o1', jobId: 'j1' },
+      });
+      delete e.careerId;
+      await assertSucceeds(setDoc(doc(alice(), 'users/alice/copilot_job_offer_events/jobOffer:o1'), e));
+    });
+
+    it('XP-bearing events and quiz/challenge/goal events are denied', async () => {
+      await assertFails(setDoc(doc(alice(), `${base}/lesson:l2`), evidence({ eventId: 'lesson:l2', xp: 10 })));
+      await assertFails(
+        setDoc(
+          doc(alice(), `${base}/quiz:c:0`),
+          evidence({ eventId: 'quiz:c:0', eventType: 'quiz', xp: 10, correct: true })
+        )
+      );
+      await assertFails(
+        setDoc(doc(alice(), `${base}/goal:g1`), evidence({ eventId: 'goal:g1', eventType: 'goal' }))
+      );
+    });
+
+    it('reserved gateway project ids cannot be pre-created', async () => {
+      const id = 'project:software_engineer_level1_lesson2';
+      await assertFails(
+        setDoc(doc(alice(), `${base}/${id}`), evidence({ eventId: id, eventType: 'project' }))
+      );
+    });
+
+    it('eventType must match the id prefix', async () => {
+      await assertFails(
+        setDoc(doc(alice(), `${base}/lesson:l9`), evidence({ eventId: 'lesson:l9', eventType: 'project' }))
+      );
+    });
+
+    it('shape checks: extra field, wrong eventId, wrong careerId', async () => {
+      await assertFails(setDoc(doc(alice(), `${base}/lesson:a`), evidence({ eventId: 'lesson:a', bonus: 1 })));
+      await assertFails(setDoc(doc(alice(), `${base}/lesson:b`), evidence({ eventId: 'lesson:zzz' })));
+      await assertFails(
+        setDoc(doc(alice(), `${base}/lesson:c`), evidence({ eventId: 'lesson:c', careerId: 'ai_engineer' }))
+      );
+    });
+
+    it('metadata: only known keys with short string / number / bool values', async () => {
+      const put = (id, metadata) =>
+        setDoc(doc(alice(), `${base}/lesson:${id}`), evidence({ eventId: `lesson:${id}`, metadata }));
+      await assertSucceeds(put('m1', {}));
+      await assertSucceeds(put('m2', { lessonId: 'l1', totalLessons: 10, currentLevelTitle: 'Basics' }));
+      await assertSucceeds(put('m3', { state: 'applied', score: 91.5 }));
+      await assertFails(put('m4', { unknownKey: 'x' }));
+      await assertFails(put('m5', manyFields(13, 'k')));
+      await assertFails(put('m6', { lessonId: 'x'.repeat(201) }));
+      await assertFails(put('m7', { lessonId: { nested: 'x' } }));
+      await assertFails(put('m8', { lessonId: ['a', 'b'] }));
+      await assertFails(
+        setDoc(doc(alice(), `${base}/lesson:m9`), evidence({ eventId: 'lesson:m9', metadata: 'not-a-map' }))
+      );
+    });
+
+    it('correct must be null, absent or a boolean; topic is length limited', async () => {
+      await assertSucceeds(
+        setDoc(doc(alice(), `${base}/lesson:c1`), evidence({ eventId: 'lesson:c1', correct: false }))
+      );
+      await assertFails(
+        setDoc(doc(alice(), `${base}/lesson:c2`), evidence({ eventId: 'lesson:c2', correct: 'yes' }))
+      );
+      await assertFails(
+        setDoc(doc(alice(), `${base}/lesson:c3`), evidence({ eventId: 'lesson:c3', topic: 't'.repeat(301) }))
+      );
+    });
+
+    it('recordedAt must be a real ISO-8601 timestamp', async () => {
+      const put = (id, recordedAt) =>
+        setDoc(doc(alice(), `${base}/lesson:${id}`), evidence({ eventId: `lesson:${id}`, recordedAt }));
+      await assertSucceeds(put('t1', '2026-11-19T11:30:00.123456')); // Dart local time
+      await assertSucceeds(put('t2', '2026-11-19T06:00:00.000Z')); // UTC
+      await assertSucceeds(put('t3', '2028-02-29T23:59:59+05:30')); // leap day + offset
+      await assertFails(put('t4', 'yesterday'));
+      await assertFails(put('t5', '2026-02-30T10:00:00.000Z'));
+      await assertFails(put('t6', '2026-13-01T10:00:00.000Z'));
+      await assertFails(put('t7', '2026-11-19T25:00:00.000Z'));
+      await assertFails(put('t8', '2026-11-19'));
+      await assertFails(put('t9', 12345));
+      const missing = evidence({ eventId: 'lesson:t10' });
+      delete missing.recordedAt;
+      await assertFails(setDoc(doc(alice(), `${base}/lesson:t10`), missing));
+    });
+
+    it('events are immutable and other users cannot create or read them', async () => {
+      await seed((db) => setDoc(doc(db, `${base}/lesson:l1`), evidence()));
+      await assertFails(updateDoc(doc(alice(), `${base}/lesson:l1`), { topic: 'x' }));
+      await assertFails(deleteDoc(doc(alice(), `${base}/lesson:l1`)));
+      await assertFails(getDoc(doc(bob(), `${base}/lesson:l1`)));
+      await assertFails(setDoc(doc(bob(), `${base}/lesson:l5`), evidence({ eventId: 'lesson:l5' })));
+    });
+  });
+
+  // ────────────────────────────────────────────────────────────────────
+  describe('copilot_learning_progress aggregate', () => {
+    const p = 'users/alice/copilot_learning_progress/software_engineer';
+
+    it('lesson progress is client-writable; XP mirrors are not', async () => {
+      await assertSucceeds(
+        setDoc(doc(alice(), p), { careerId: 'software_engineer', completedLessonIds: ['l1'], totalLessons: 10 })
+      );
+      await assertSucceeds(updateDoc(doc(alice(), p), { completedLessonIds: arrayUnion('l2') }));
+      await assertFails(updateDoc(doc(alice(), p), { careerTotalXp: 5 }));
+      await assertFails(updateDoc(doc(alice(), p), { completedCourseEventIds: arrayUnion('quiz:x:0') }));
+      await assertFails(updateDoc(doc(alice(), p), { courseEvidenceIds: arrayUnion('quiz:x:0') }));
+    });
+
+    it('cannot create the aggregate with server-owned keys, cannot delete it', async () => {
+      await assertFails(setDoc(doc(alice(), p), { careerId: 'software_engineer', careerTotalXp: 999 }));
+      await seed((db) => setDoc(doc(db, p), { careerId: 'software_engineer' }));
+      await assertFails(deleteDoc(doc(alice(), p)));
+    });
+
+    it('client-writable fields are type and size validated', async () => {
+      const ok = { careerId: 'software_engineer', completedLessonIds: ['l1'], totalLessons: 10 };
+      await assertSucceeds(setDoc(doc(alice(), p), { ...ok, currentLevelTitle: null, totalLessons: null }));
+      await assertFails(setDoc(doc(alice(), p), { ...ok, totalLessons: -1 }));
+      await assertFails(setDoc(doc(alice(), p), { ...ok, totalLessons: 'ten' }));
+      await assertFails(setDoc(doc(alice(), p), { ...ok, currentLevelTitle: 't'.repeat(301) }));
+      await assertFails(setDoc(doc(alice(), p), { ...ok, completedLessonIds: 'l1' }));
+      await assertFails(
+        setDoc(doc(alice(), p), {
+          ...ok,
+          completedLessonIds: Array.from({ length: 5001 }, (_, i) => `l${i}`),
+        })
+      );
+      await assertFails(setDoc(doc(alice(), p), { ...ok, ...manyFields(45) }));
+    });
+
+    it("another user cannot read or write alice's aggregate", async () => {
+      await seed((db) => setDoc(doc(db, p), { careerId: 'software_engineer' }));
+      await assertFails(getDoc(doc(bob(), p)));
+      await assertFails(updateDoc(doc(bob(), p), { totalLessons: 5 }));
+    });
+  });
+
+  // ────────────────────────────────────────────────────────────────────
+  describe('copilot_daily_goals', () => {
+    const gp = (id = GOAL_ID) => `users/alice/copilot_daily_goals/${id}`;
+
+    it('owner can create valid daily, weekly, monthly and AI-style goals', async () => {
+      await assertSucceeds(setDoc(doc(alice(), gp()), goal()));
+      await assertSucceeds(
+        setDoc(
+          doc(alice(), gp(gid('2026-11-16', 2))), // weekly goal: Monday date
+          goal({ date: '2026-11-16', xpReward: 150 })
+        )
+      );
+      await assertSucceeds(
+        setDoc(
+          doc(alice(), gp(gid('2026-11', 0, 'software_engineer_gen_mo_01'))), // monthly goal
+          goal({ date: '2026-11', xpReward: 400 })
+        )
+      );
+      await assertSucceeds(
+        setDoc(doc(alice(), gp(`alice_${TODAY}_1`)), goal({ id: `alice_${TODAY}_1` }))
+      );
+    });
+
+    it('create is rejected for bad completion, XP, uid, date, id or index', async () => {
+      await assertFails(setDoc(doc(alice(), gp()), goal({ isCompleted: true })));
+      await assertFails(setDoc(doc(alice(), gp()), goal({ xpReward: 501 })));
+      await assertFails(setDoc(doc(alice(), gp()), goal({ xpReward: -1 })));
+      await assertFails(setDoc(doc(alice(), gp()), goal({ uid: 'bob' })));
+      await assertFails(setDoc(doc(alice(), gp()), goal({ date: '19-11-2026' })));
+      await assertFails(setDoc(doc(alice(), gp()), goal({ date: '2026-11-20' }))); // id date mismatch
+      await assertFails(setDoc(doc(alice(), gp(gid(TODAY, 4))), goal()));
+      await assertFails(setDoc(doc(alice(), gp(`bad id_${TODAY}_0`)), goal()));
+      const noDate = goal();
+      delete noDate.date;
+      await assertFails(setDoc(doc(alice(), gp()), noDate));
+      await assertFails(setDoc(doc(alice(), gp()), goal({ title: '' })));
+      await assertFails(setDoc(doc(alice(), gp()), goal({ title: 't'.repeat(301) })));
+      await assertFails(setDoc(doc(alice(), gp()), goal({ linkedSkill: 's'.repeat(101) })));
+      await assertFails(setDoc(doc(alice(), gp()), goal(manyFields(35))));
+    });
+
+    it('a client cannot pre-set completedAt on create', async () => {
+      await assertFails(setDoc(doc(alice(), gp()), goal({ completedAt: '2026-11-19T06:00:00.000Z' })));
+    });
+
+    it('impossible calendar dates are rejected (real calendar check)', async () => {
+      const bad = [
+        '2026-13-01',
+        '2026-00-10',
+        '2026-11-00',
+        '2026-02-30',
+        '2026-04-31',
+        '2026-11-31',
+        '2025-02-29', // not a leap year
+        '2100-01-01', // outside 2000-2099
+        '1999-12-31',
+      ];
+      for (const date of bad) {
+        await assertFails(setDoc(doc(alice(), gp(gid(date))), goal({ date })));
+      }
+    });
+
+    it('real calendar dates are accepted, including leap day and month ends', async () => {
+      const good = ['2026-12-31', '2026-11-30', '2026-02-28', '2028-02-29', '2000-02-29', '2026-01-01'];
+      for (const date of good) {
+        await assertSucceeds(setDoc(doc(alice(), gp(gid(date))), goal({ date })));
+      }
+    });
+
+    it('monthly goal dates must be a real yyyy-MM', async () => {
+      for (const date of ['2026-13', '2026-00', '26-11', '2026-1']) {
+        await assertFails(setDoc(doc(alice(), gp(gid(date))), goal({ date })));
+      }
+      await assertSucceeds(setDoc(doc(alice(), gp(gid('2026-12'))), goal({ date: '2026-12' })));
+    });
+
+    it("another user cannot create, read or delete alice's goals", async () => {
+      await seed((db) => setDoc(doc(db, gp()), goal()));
+      await assertFails(setDoc(doc(bob(), gp(gid(TODAY, 1, 'software_engineer_se_f_02'))), goal()));
+      await assertFails(getDoc(doc(bob(), gp())));
+      await assertFails(deleteDoc(doc(bob(), gp())));
+    });
+
+    it('owner can update goal text and a capped xpReward', async () => {
+      await seed((db) => setDoc(doc(db, gp()), goal()));
+      await assertSucceeds(updateDoc(doc(alice(), gp()), { title: 'New title' }));
+      await assertSucceeds(updateDoc(doc(alice(), gp()), { xpReward: 20 }));
+      await assertFails(updateDoc(doc(alice(), gp()), { xpReward: 501 }));
+    });
+
+    it('client can never complete a goal (false -> true)', async () => {
+      await seed((db) => setDoc(doc(db, gp()), goal()));
+      await assertFails(updateDoc(doc(alice(), gp()), { isCompleted: true }));
+      await assertFails(updateDoc(doc(alice(), gp()), { isCompleted: true, completedAt: 'x' }));
+    });
+
+    it('client can un-complete a gateway-completed goal (true -> false) but cannot touch completedAt', async () => {
+      await seed((db) =>
+        setDoc(doc(db, gp()), goal({ isCompleted: true, completedAt: '2026-11-19T06:00:00.000Z' }))
+      );
+      await assertFails(updateDoc(doc(alice(), gp()), { completedAt: '2030-01-01T00:00:00.000Z' }));
+      await assertFails(updateDoc(doc(alice(), gp()), { completedAt: deleteField() }));
+      await assertSucceeds(updateDoc(doc(alice(), gp()), { isCompleted: false }));
+    });
+
+    it('uid, careerId and date are immutable once present', async () => {
+      await seed((db) => setDoc(doc(db, gp()), goal()));
+      await assertFails(updateDoc(doc(alice(), gp()), { date: '2026-11-20' }));
+      await assertFails(updateDoc(doc(alice(), gp()), { careerId: 'ai_engineer' }));
+      await assertFails(updateDoc(doc(alice(), gp()), { uid: 'bob' }));
+      await assertFails(updateDoc(doc(alice(), gp()), { careerId: deleteField() }));
+    });
+
+    it('legacy goal without careerId can be upgraded by adding it', async () => {
+      const legacy = goal();
+      delete legacy.careerId;
+      await seed((db) => setDoc(doc(db, gp()), legacy));
+      await assertSucceeds(updateDoc(doc(alice(), gp()), { careerId: 'software_engineer' }));
+    });
+
+    it('owner can delete a goal', async () => {
+      await seed((db) => setDoc(doc(db, gp()), goal()));
+      await assertSucceeds(deleteDoc(doc(alice(), gp())));
+    });
+  });
+
+  // ────────────────────────────────────────────────────────────────────
+  describe('wildcard user subcollections', () => {
+    it('client-writable subcollections stay owner read/write', async () => {
+      await assertSucceeds(setDoc(doc(alice(), 'users/alice/copilot_progress/p1'), { xpEarned: 10 }));
+      await assertSucceeds(getDoc(doc(alice(), 'users/alice/copilot_progress/p1')));
+      await assertSucceeds(setDoc(doc(alice(), 'users/alice/copilot/skill_profile'), { targetRole: 'x' }));
+      await assertSucceeds(setDoc(doc(alice(), 'users/alice/copilot_skill_gaps/g1'), { priority: 1 }));
+      await assertSucceeds(setDoc(doc(alice(), 'users/alice/copilot_next_actions/a1'), { priority: 1 }));
+      await assertSucceeds(setDoc(doc(alice(), 'users/alice/copilot_recommendations/r1'), { priority: 1 }));
+      await assertSucceeds(setDoc(doc(alice(), 'users/alice/copilot_skill_gap_history/h1'), { gaps: [] }));
+    });
+
+    it('other users cannot read or write them', async () => {
+      await seed((db) => setDoc(doc(db, 'users/alice/copilot_progress/p1'), { xpEarned: 10 }));
+      await assertFails(getDoc(doc(bob(), 'users/alice/copilot_progress/p1')));
+      await assertFails(setDoc(doc(bob(), 'users/alice/copilot_progress/p2'), { xpEarned: 10 }));
+      await assertFails(getDoc(doc(anon(), 'users/alice/copilot_progress/p1')));
+    });
+
+    it('protected subcollections cannot be reopened through the catch-all, including nested paths', async () => {
+      await assertFails(setDoc(doc(alice(), 'users/alice/copilot_goal_events/x'), { a: 1 }));
+      await assertFails(setDoc(doc(alice(), 'users/alice/copilot_goal_template_events/x'), { a: 1 }));
+      await assertFails(setDoc(doc(alice(), 'users/alice/copilot_daily_goals/g1/sub/doc'), { a: 1 }));
+      await assertFails(
+        setDoc(doc(alice(), 'users/alice/copilot_goal_template_events/x/sub/doc'), { a: 1 })
+      );
+      await assertFails(
+        updateDoc(doc(alice(), 'users/alice/copilot_learning_progress/c/events/e'), { xp: 100 })
+      );
+      await assertFails(
+        setDoc(doc(alice(), 'users/alice/copilot_learning_progress/c/other/doc'), { xp: 100 })
+      );
+    });
+
+    it('documents current behaviour: an unknown owner subcollection is client-writable', async () => {
+      // If a NEW server-written subcollection is added, it must be added to
+      // serverOnlyUserSubs() in firestore.rules; this test documents why.
+      await assertSucceeds(setDoc(doc(alice(), 'users/alice/some_new_collection/x'), { a: 1 }));
+    });
+  });
+
+  // ────────────────────────────────────────────────────────────────────
+  describe('server-only collections', () => {
+    for (const col of ['rewards', 'quests', 'achievements', 'analytics']) {
+      it(`${col}/{uid}: owner can read, nobody can write`, async () => {
+        await seed((db) => setDoc(doc(db, `${col}/alice`), { v: 1 }));
+        await assertSucceeds(getDoc(doc(alice(), `${col}/alice`)));
+        await assertFails(getDoc(doc(bob(), `${col}/alice`)));
+        await assertFails(setDoc(doc(alice(), `${col}/alice`), { v: 2 }));
+        await assertFails(updateDoc(doc(alice(), `${col}/alice`), { v: 3 }));
+        await assertFails(deleteDoc(doc(alice(), `${col}/alice`)));
+        await assertFails(setDoc(doc(alice(), `${col}/new`), { v: 1 }));
+      });
     }
+
+    it('rewards history is read-only for the owner', async () => {
+      await seed((db) => setDoc(doc(db, 'rewards/alice/history/h1'), { xpAmount: 20 }));
+      await assertSucceeds(getDoc(doc(alice(), 'rewards/alice/history/h1')));
+      await assertFails(getDoc(doc(bob(), 'rewards/alice/history/h1')));
+      await assertFails(setDoc(doc(alice(), 'rewards/alice/history/h2'), { xpAmount: 9999 }));
+      await assertFails(deleteDoc(doc(alice(), 'rewards/alice/history/h1')));
+    });
+
+    it('rewards/quests/achievements cannot be created by a client even for itself', async () => {
+      await assertFails(setDoc(doc(alice(), 'rewards/alice'), { streakShieldCount: 99 }));
+      await assertFails(setDoc(doc(alice(), 'quests/alice'), { claimedQuestIds: [] }));
+      await assertFails(setDoc(doc(alice(), 'achievements/alice'), { unlocked: [] }));
+    });
   });
 
-  test('unlisted user subcollection stays owner-only (compat)', async () => {
-    await assertSucceeds(setDoc(doc(db('alice'), 'users/alice/future_collection/x'), { a: 1 }));
-    await assertFails(setDoc(doc(db('bob'), 'users/alice/future_collection/x'), { a: 1 }));
+  // ────────────────────────────────────────────────────────────────────
+  describe('leaderboard', () => {
+    const p = 'leaderboard/global/entries/alice';
+
+    it('any signed-in user can read; anonymous cannot', async () => {
+      await seed((db) => setDoc(doc(db, p), { totalXp: 100 }));
+      await assertSucceeds(getDoc(doc(alice(), p)));
+      await assertSucceeds(getDoc(doc(bob(), p)));
+      await assertFails(getDoc(doc(anon(), p)));
+    });
+
+    it('nobody can create or update; only the owner can delete', async () => {
+      await seed((db) => setDoc(doc(db, p), { totalXp: 100 }));
+      await assertFails(updateDoc(doc(alice(), p), { totalXp: 999999 }));
+      await assertFails(setDoc(doc(bob(), 'leaderboard/global/entries/bob'), { totalXp: 999999 }));
+      await assertFails(deleteDoc(doc(bob(), p)));
+      await assertSucceeds(deleteDoc(doc(alice(), p)));
+    });
+
+    it('weekly boards follow the same rules', async () => {
+      const w = 'leaderboard/weekly_2026_11_16/entries/alice';
+      await seed((db) => setDoc(doc(db, w), { weeklyXp: 10 }));
+      await assertSucceeds(getDoc(doc(bob(), w)));
+      await assertFails(setDoc(doc(alice(), w), { weeklyXp: 99999 }));
+    });
   });
 
-  test('existing client-written Copilot docs keep working (copilot_progress, copilot/*)', async () => {
-    await assertSucceeds(setDoc(doc(db('alice'), 'users/alice/copilot_progress/p2'), { xpEarned: 9, goalsCompleted: 1 }));
-    await assertSucceeds(setDoc(doc(db('alice'), 'users/alice/copilot/skill_profile_software_engineer'), { uid: 'alice' }));
-    await assertSucceeds(setDoc(doc(db('alice'), 'users/alice/copilot_skill_gaps/gap1'), { skillName: 'Git' }));
+  // ────────────────────────────────────────────────────────────────────
+  describe('ai_memory', () => {
+    it('owner read/write, others denied', async () => {
+      await assertSucceeds(setDoc(doc(alice(), 'ai_memory/alice'), { xp: 1 }));
+      await assertSucceeds(setDoc(doc(alice(), 'ai_memory/alice/careers/software_engineer'), { xp: 1 }));
+      await assertSucceeds(deleteDoc(doc(alice(), 'ai_memory/alice')));
+      await assertFails(getDoc(doc(bob(), 'ai_memory/alice')));
+      await assertFails(setDoc(doc(bob(), 'ai_memory/alice'), { xp: 1 }));
+    });
+
+    it('documents are limited to 80 fields (root and nested)', async () => {
+      await assertFails(setDoc(doc(alice(), 'ai_memory/alice'), manyFields(90)));
+      await assertFails(setDoc(doc(alice(), 'ai_memory/alice/careers/software_engineer'), manyFields(90)));
+    });
   });
 
-  test('default deny for unknown collections and unknown rewards subpaths', async () => {
-    await assertFails(setDoc(doc(db('alice'), 'random/x'), { a: 1 }));
-    await assertFails(setDoc(doc(db('alice'), 'rewards/alice/other/x'), { a: 1 }));
-    await assertFails(getDoc(doc(db('alice'), 'random/x')));
+  // ────────────────────────────────────────────────────────────────────
+  for (const col of ['saved_jobs', 'applications']) {
+    describe(col, () => {
+      const data = (uid, over = {}) => ({ userId: uid, jobTitle: 'Engineer', companyName: 'Acme', ...over });
+
+      it('owner can create with the uid_ prefix', async () => {
+        await assertSucceeds(setDoc(doc(alice(), `${col}/alice_job1`), data('alice')));
+      });
+
+      it('document-id squatting is rejected', async () => {
+        await assertFails(setDoc(doc(bob(), `${col}/alice_job1`), data('bob')));
+        await assertFails(setDoc(doc(bob(), `${col}/alice_job1`), data('alice')));
+        // the victim is not blocked
+        await assertSucceeds(setDoc(doc(alice(), `${col}/alice_job1`), data('alice')));
+      });
+
+      it('ids without the caller prefix are rejected, even with the right userId', async () => {
+        await assertFails(setDoc(doc(alice(), `${col}/job1`), data('alice')));
+        await assertFails(setDoc(doc(alice(), `${col}/alice_`), data('alice')));
+        await assertFails(setDoc(doc(alice(), `${col}/alicex_job1`), data('alice')));
+      });
+
+      it('userId must be the caller', async () => {
+        await assertFails(setDoc(doc(alice(), `${col}/alice_job2`), data('bob')));
+      });
+
+      it('existence probe: own prefix allowed, foreign prefix denied', async () => {
+        await assertSucceeds(getDoc(doc(alice(), `${col}/alice_missing`)));
+        await assertFails(getDoc(doc(alice(), `${col}/bob_missing`)));
+      });
+
+      it('owner can read, update and delete; others cannot', async () => {
+        await seed((db) => setDoc(doc(db, `${col}/alice_job1`), data('alice')));
+        await assertSucceeds(getDoc(doc(alice(), `${col}/alice_job1`)));
+        await assertFails(getDoc(doc(bob(), `${col}/alice_job1`)));
+        await assertSucceeds(updateDoc(doc(alice(), `${col}/alice_job1`), { jobTitle: 'Senior' }));
+        await assertFails(updateDoc(doc(alice(), `${col}/alice_job1`), { userId: 'bob' }));
+        await assertFails(updateDoc(doc(bob(), `${col}/alice_job1`), { jobTitle: 'x' }));
+        await assertFails(deleteDoc(doc(bob(), `${col}/alice_job1`)));
+        await assertSucceeds(deleteDoc(doc(alice(), `${col}/alice_job1`)));
+      });
+
+      it('list is only allowed when constrained to the caller', async () => {
+        await seed(async (db) => {
+          await setDoc(doc(db, `${col}/alice_job1`), data('alice'));
+          await setDoc(doc(db, `${col}/bob_job1`), data('bob'));
+        });
+        await assertSucceeds(getDocs(query(collection(alice(), col), where('userId', '==', 'alice'))));
+        await assertFails(getDocs(collection(alice(), col)));
+        await assertFails(getDocs(query(collection(alice(), col), where('userId', '==', 'bob'))));
+      });
+
+      it('documents are limited to 60 fields', async () => {
+        await assertFails(setDoc(doc(alice(), `${col}/alice_wide`), data('alice', manyFields(61))));
+      });
+    });
+  }
+
+  describe('applications cover letter size', () => {
+    it('create and update are limited to 10000 characters', async () => {
+      const ok = { userId: 'alice', coverLetter: 'x'.repeat(10000) };
+      await assertSucceeds(setDoc(doc(alice(), 'applications/alice_job1'), ok));
+      await assertFails(
+        setDoc(doc(alice(), 'applications/alice_job2'), { userId: 'alice', coverLetter: 'x'.repeat(10001) })
+      );
+      await assertFails(updateDoc(doc(alice(), 'applications/alice_job1'), { coverLetter: 'x'.repeat(10001) }));
+    });
+  });
+
+  // ────────────────────────────────────────────────────────────────────
+  describe('default deny', () => {
+    it('unknown top-level collections are denied for everyone', async () => {
+      await seed((db) => setDoc(doc(db, 'random/doc'), { a: 1 }));
+      await assertFails(getDoc(doc(alice(), 'random/doc')));
+      await assertFails(setDoc(doc(alice(), 'random/doc2'), { a: 1 }));
+      await assertFails(getDoc(doc(anon(), 'random/doc')));
+    });
   });
 });
 
-describe('users — server-owned XP fields', () => {
-  test.each([
-    ['increment(1)', { totalXp: increment(1) }],
-    ['increment(50)', { totalXp: increment(50) }],
-    ['increment(3000)', { totalXp: increment(3000) }],
-    ['set huge value', { totalXp: 9999999 }],
-    ['decrease', { totalXp: 10 }],
-    ['totalGoalsCompleted +1', { totalGoalsCompleted: increment(1) }],
-    ['totalGoalsCompleted set', { totalGoalsCompleted: 500 }],
-    ['xpPoints set', { xpPoints: 5 }],
-  ])('client cannot change XP counters: %s (moved to server)', async (_label, data) => {
-    await assertFails(updateDoc(doc(db('alice'), 'users/alice'), data));
-  });
+/*
+README — how to run (from the repository root; needs Node 18+, Java 11+ and firebase-tools)
 
-  test('forged XP via merge-set is denied too', async () => {
-    await assertFails(setDoc(doc(db('alice'), 'users/alice'), { totalXp: 99999 }, { merge: true }));
-  });
+  cd test/firestore_rules && npm install && cd ../..
+  firebase emulators:exec --config test/firestore_rules/firebase.test.json \
+    --project demo-career-guide --only firestore \
+    "node --test test/firestore_rules/firestore.rules.test.js"
 
-  test('re-sending the UNCHANGED totalXp alongside a profile edit is allowed', async () => {
-    await assertSucceeds(setDoc(doc(db('alice'), 'users/alice'), { totalXp: 100, bio: 'same xp' }, { merge: true }));
-  });
-
-  test("a user cannot change another user's XP or profile", async () => {
-    await assertFails(updateDoc(doc(db('bob'), 'users/alice'), { totalXp: 100000 }));
-    await assertFails(updateDoc(doc(db('bob'), 'users/alice'), { bio: 'hacked' }));
-  });
-
-  test('users document cannot be deleted by client', async () => {
-    await assertFails(deleteDoc(doc(db('alice'), 'users/alice')));
-  });
-});
-
-describe('users — create', () => {
-  test('signup-style create passes', async () => {
-    await assertSucceeds(setDoc(doc(db('carol'), 'users/carol'), { name: 'C', xpPoints: 0, createdAt: new Date() }));
-  });
-  test('create with explicit zero counters passes', async () => {
-    await assertSucceeds(setDoc(doc(db('erin'), 'users/erin'), { name: 'E', totalXp: 0, totalGoalsCompleted: 0 }));
-  });
-  test.each([
-    ['totalXp 1', { totalXp: 1 }],
-    ['totalXp 3000 (Phase 1 allowed this)', { totalXp: 3000 }],
-    ['xpPoints 5', { xpPoints: 5 }],
-    ['totalGoalsCompleted 1', { totalGoalsCompleted: 1 }],
-  ])('create with %s is denied', async (_label, extra) => {
-    await assertFails(setDoc(doc(db('dave'), 'users/dave'), { name: 'D', ...extra }));
-  });
-  test("cannot create another user's document", async () => {
-    await assertFails(setDoc(doc(db('bob'), 'users/zed'), { name: 'Z' }));
-  });
-});
-
-describe('users — legitimate profile and field updates keep working', () => {
-  test('ProfileScreen edit payload passes', async () => {
-    await assertSucceeds(updateDoc(doc(db('alice'), 'users/alice'), {
-      name: 'Alice B', city: 'Dehradun, India', phone: '+91 9876543210',
-      bio: 'Learning AI', targetRole: 'Software Engineer', experience: '1–2 years',
-      updatedAt: '2026-11-14T00:00:00.000Z',
-    }));
-  });
-  test('skills update passes', async () => {
-    await assertSucceeds(updateDoc(doc(db('alice'), 'users/alice'), { skills: ['Python', 'Git'] }));
-  });
-  test('other, not-yet-inventoried fields stay client-writable (compat)', async () => {
-    await assertSucceeds(updateDoc(doc(db('alice'), 'users/alice'), {
-      appliedJobs: 2, completedSteps: 4, dailyStreak: 3, lastActiveAt: 1,
-    }));
-  });
-  test.each([
-    ['oversized bio', { bio: 'x'.repeat(1001) }],
-    ['oversized name', { name: 'n'.repeat(101) }],
-    ['name not a string', { name: 12345 }],
-    ['skills not a list', { skills: 'python' }],
-    ['too many skills', { skills: Array(201).fill('s') }],
-  ])('invalid profile value is denied: %s', async (_label, data) => {
-    await assertFails(updateDoc(doc(db('alice'), 'users/alice'), data));
-  });
-});
-
-describe('XP ledgers are server-written (client cannot forge evidence)', () => {
-  const base = 'users/alice/copilot_learning_progress/software_engineer/events/';
-
-  test('client cannot create ledger rows, even small or zero-XP ones', async () => {
-    await assertFails(setDoc(doc(db('alice'), 'users/alice/copilot_goal_events/goal:g1'), { xp: 20 }));
-    await assertFails(setDoc(doc(db('alice'), 'users/alice/copilot_goal_events/goal:g2'), { xp: 0 }));
-    await assertFails(setDoc(doc(db('alice'), base + 'quiz:c1:1'), { xp: 10, correct: true }));
-    await assertFails(setDoc(doc(db('alice'), base + 'project:c9'), { xp: 100 }));
-    await assertFails(setDoc(doc(db('alice'), 'users/alice/copilot_job_offer_events/jobOffer:o2'), { xp: 0 }));
-    await assertFails(setDoc(doc(db('alice'), 'rewards/alice/history/checkin_2026_11_10'), { xpAmount: 10 }));
-  });
-  test('client cannot overwrite or delete existing ledger rows', async () => {
-    await assertFails(updateDoc(doc(db('alice'), 'users/alice/copilot_goal_events/goal:g0'), { xp: 999 }));
-    await assertFails(deleteDoc(doc(db('alice'), 'users/alice/copilot_goal_events/goal:g0')));
-    await assertFails(setDoc(doc(db('alice'), base + 'quiz:c1:0'), { xp: 10 }));
-    await assertFails(deleteDoc(doc(db('alice'), base + 'quiz:c1:0')));
-    await assertFails(deleteDoc(doc(db('alice'), 'rewards/alice/history/dailybox_2026_11_9')));
-  });
-  test('ledgers cannot be reopened through the generic subcollection wildcard', async () => {
-    await assertFails(setDoc(doc(db('alice'), 'users/alice/copilot_goal_events/sneaky'), { xp: 1 }));
-    await assertFails(setDoc(doc(db('alice'), 'users/alice/copilot_learning_progress/other/events/e'), { xp: 1 }));
-  });
-  test('server-written rows are readable by the owner afterwards', async () => {
-    await asServer((a) => setDoc(doc(a, base + 'quiz:c1:2'), { xp: 10 }));
-    await assertSucceeds(getDoc(doc(db('alice'), base + 'quiz:c1:2')));
-    await assertFails(getDoc(doc(db('bob'), base + 'quiz:c1:2')));
-  });
-});
-
-describe('learning-progress aggregate', () => {
-  const agg = 'users/alice/copilot_learning_progress/software_engineer';
-
-  test('legitimate lesson progress writes still pass', async () => {
-    await assertSucceeds(setDoc(doc(db('alice'), agg), {
-      completedLessonIds: arrayUnion('course:c1'), lastLessonId: 'course:c1',
-      currentLevelTitle: 'Intro', totalLessons: 10, updatedAt: '2026-11-14T00:00:00.000Z',
-    }, { merge: true }));
-  });
-  test('first visit to a career (create without XP fields) passes', async () => {
-    await assertSucceeds(setDoc(doc(db('alice'), 'users/alice/copilot_learning_progress/data_scientist'), {
-      careerId: 'data_scientist', totalLessons: 5,
-    }));
-  });
-  test.each([
-    ['careerTotalXp increment', { careerTotalXp: increment(10) }],
-    ['careerTotalXp set', { careerTotalXp: 99999 }],
-    ['completedCourseEventIds', { completedCourseEventIds: arrayUnion('quiz:c1:9') }],
-    ['courseEvidenceIds', { courseEvidenceIds: arrayUnion('quiz:c1:9') }],
-  ])('server-owned aggregate field is denied: %s', async (_label, data) => {
-    await assertFails(setDoc(doc(db('alice'), agg), data, { merge: true }));
-  });
-  test('create carrying a server-owned field is denied', async () => {
-    await assertFails(setDoc(doc(db('alice'), 'users/alice/copilot_learning_progress/ml_engineer'), {
-      careerId: 'ml_engineer', careerTotalXp: 5000,
-    }));
-  });
-  test('aggregate cannot be deleted by the client', async () => {
-    await assertFails(deleteDoc(doc(db('alice'), agg)));
-  });
-  test("another user cannot touch alice's aggregate", async () => {
-    await assertFails(setDoc(doc(db('bob'), agg), { totalLessons: 1 }, { merge: true }));
-  });
-});
-
-describe('daily goals', () => {
-  const col = 'users/alice/copilot_daily_goals/';
-
-  test('creating goals (as the generator does) passes', async () => {
-    await assertSucceeds(setDoc(doc(db('alice'), col + 'g2'), {
-      id: 'g2', title: 'Read', xpReward: 50, isCompleted: false, date: '2026-11-14', careerId: 'software_engineer',
-    }));
-  });
-  test('re-saving an existing uncompleted goal with merge passes', async () => {
-    await assertSucceeds(setDoc(doc(db('alice'), col + 'g1'), { id: 'g1', xpReward: 20, isCompleted: false }, { merge: true }));
-  });
-  test('client cannot create an already-completed goal', async () => {
-    await assertFails(setDoc(doc(db('alice'), col + 'g3'), { id: 'g3', xpReward: 20, isCompleted: true }));
-  });
-  test('client cannot flip isCompleted either way (moved to server)', async () => {
-    await assertFails(updateDoc(doc(db('alice'), col + 'g1'), { isCompleted: true }));
-    await assertFails(updateDoc(doc(db('alice'), col + g_done_id()), { isCompleted: false }));
-    await assertFails(setDoc(doc(db('alice'), col + g_done_id()), { id: 'g_done', isCompleted: false }, { merge: true }));
-  });
-  test('reward cap and type checks remain (defence in depth)', async () => {
-    await assertFails(setDoc(doc(db('alice'), col + 'g4'), { id: 'g4', xpReward: 501 }));
-    await assertFails(setDoc(doc(db('alice'), col + 'g5'), { id: 'g5', xpReward: -5 }));
-    await assertFails(setDoc(doc(db('alice'), col + 'g6'), { id: 'g6', xpReward: 'lots' }));
-  });
-  test('editing other goal fields and deleting a goal still work', async () => {
-    await assertSucceeds(updateDoc(doc(db('alice'), col + 'g1'), { title: 'Edited' }));
-    await assertSucceeds(deleteDoc(doc(db('alice'), col + 'g1')));
-  });
-  test("bob cannot write alice's goals", async () => {
-    await assertFails(setDoc(doc(db('bob'), col + 'g7'), { id: 'g7', xpReward: 1 }));
-  });
-});
-
-function g_done_id() { return 'g_done'; }
-
-describe('old client transaction shapes are now denied (moved to server)', () => {
-  test('toggleGoalCompletion-style transaction fails', async () => {
-    const d = db('alice');
-    await assertFails(runTransaction(d, async (tx) => {
-      const goalRef = doc(d, 'users/alice/copilot_daily_goals/g1');
-      const userRef = doc(d, 'users/alice');
-      await tx.get(goalRef);
-      tx.update(goalRef, { isCompleted: true });
-      tx.set(userRef, { totalXp: increment(20) }, { merge: true });
-      tx.set(doc(d, 'users/alice/copilot_goal_events/software_engineer__goal_g1'), { xp: 20, eventType: 'goal' }, { merge: true });
-    }));
-  });
-  test('recordCourseEvent-style transaction fails', async () => {
-    const d = db('alice');
-    await assertFails(runTransaction(d, async (tx) => {
-      tx.set(doc(d, 'users/alice/copilot_learning_progress/software_engineer/events/quiz:c1:7'), { xp: 10 });
-      tx.set(doc(d, 'users/alice'), { totalXp: increment(10) }, { merge: true });
-    }));
-  });
-  test('milestone-style transaction fails', async () => {
-    const d = db('alice');
-    await assertFails(runTransaction(d, async (tx) => {
-      const r = doc(d, 'rewards/alice');
-      await tx.get(r);
-      tx.set(r, { claimedMilestoneIds: arrayUnion('streak_100') }, { merge: true });
-      tx.set(doc(d, 'users/alice'), { totalXp: increment(1000) }, { merge: true });
-      tx.set(doc(d, 'rewards/alice/history/milestone_streak_100'), { xpAmount: 1000 });
-    }));
-  });
-});
-
-describe('rewards, quests and achievements are server-only', () => {
-  test.each([
-    ['shield +1', { streakShieldCount: increment(1) }],
-    ['shield huge', { streakShieldCount: 100 }],
-    ['claimed milestones reset', { claimedMilestoneIds: [] }],
-    ['claimed milestone added', { claimedMilestoneIds: arrayUnion('streak_100') }],
-    ['daily-box gate reset', { dailyBoxClaimedOn: '' }],
-    ['check-in gate reset', { lastCheckInOn: '' }],
-    ['surprise gate reset', { surpriseRollDate: '' }],
-    ['multiplier', { xpMultiplierValue: 3, xpMultiplierExpiresAt: Date.now() + 1000 }],
-  ])('client cannot write rewards/alice: %s', async (_label, data) => {
-    await assertFails(updateDoc(doc(db('alice'), 'rewards/alice'), data));
-  });
-  test('client cannot create or delete reward docs', async () => {
-    await assertFails(setDoc(doc(db('carol'), 'rewards/carol'), { streakShieldCount: 0 }));
-    await assertFails(deleteDoc(doc(db('alice'), 'rewards/alice')));
-  });
-  test('quests cannot be written, claimed or reset by the client', async () => {
-    await assertFails(updateDoc(doc(db('alice'), 'quests/alice'), { claimedQuestIds: arrayUnion('q2') }));
-    await assertFails(updateDoc(doc(db('alice'), 'quests/alice'), { claimedQuestIds: [] }));
-    await assertFails(updateDoc(doc(db('alice'), 'quests/alice'), {
-      daily: [{ id: 'daily_goals_3_x', status: 'completed', xpReward: 100000 }],
-    }));
-    await assertFails(setDoc(doc(db('carol'), 'quests/carol'), { daily: [] }));
-    await assertFails(deleteDoc(doc(db('alice'), 'quests/alice')));
-  });
-  test('achievements cannot be written by the client', async () => {
-    await assertFails(updateDoc(doc(db('alice'), 'achievements/alice'), {
-      unlocked: arrayUnion({ id: 'level_20', unlockedAt: 2 }),
-    }));
-    await assertFails(updateDoc(doc(db('alice'), 'achievements/alice'), { unlocked: [] }));
-    await assertFails(setDoc(doc(db('carol'), 'achievements/carol'), { unlocked: [] }));
-  });
-  test('analytics cache cannot be written by the client', async () => {
-    await assertFails(setDoc(doc(db('alice'), 'analytics/alice'), { totalGoalsCompleted: 99999 }));
-    await assertFails(updateDoc(doc(db('alice'), 'analytics/alice'), { totalGoalsCompleted: 99999 }));
-  });
-  test("bob cannot write alice's rewards, quests or achievements", async () => {
-    await assertFails(updateDoc(doc(db('bob'), 'rewards/alice'), { streakShieldCount: 50 }));
-    await assertFails(updateDoc(doc(db('bob'), 'quests/alice'), { claimedQuestIds: [] }));
-    await assertFails(updateDoc(doc(db('bob'), 'achievements/alice'), { unlocked: [] }));
-  });
-});
-
-describe('leaderboard is server-written', () => {
-  const entry = (xp, extra = {}) => ({ displayName: 'Alice', totalXp: xp, level: 1, weeklyXp: 10, xp: 10, updatedAt: 1, ...extra });
-
-  test('client cannot create or update entries, even "valid-looking" ones (moved to server)', async () => {
-    await assertFails(setDoc(doc(db('alice'), 'leaderboard/global/entries/alice'), entry(100), { merge: true }));
-    await assertFails(setDoc(doc(db('alice'), 'leaderboard/global/entries/alice'), entry(101), { merge: true }));
-    await assertFails(setDoc(doc(db('alice'), 'leaderboard/global/entries/alice'), entry(0, { level: 100 }), { merge: true }));
-    await assertFails(setDoc(doc(db('alice'), 'leaderboard/weekly_2026_11_9/entries/alice'), entry(100), { merge: true }));
-    await assertFails(setDoc(doc(db('alice'), 'leaderboard/hacked/entries/alice'), entry(100)));
-    await assertFails(updateDoc(doc(db('alice'), 'leaderboard/global/entries/alice'), { displayName: 'Evil <b>' }));
-  });
-  test("user cannot write another user's entry", async () => {
-    await assertFails(setDoc(doc(db('bob'), 'leaderboard/global/entries/alice'), entry(0)));
-  });
-  test('signed-in users can read all entries; anonymous cannot', async () => {
-    await assertSucceeds(getDocs(collection(db('bob'), 'leaderboard/global/entries')));
-    await assertFails(getDocs(collection(anon(), 'leaderboard/global/entries')));
-  });
-  test('owner can delete own entry but not someone else\'s', async () => {
-    await assertFails(deleteDoc(doc(db('alice'), 'leaderboard/global/entries/bob')));
-    await assertSucceeds(deleteDoc(doc(db('alice'), 'leaderboard/global/entries/alice')));
-  });
-});
-
-describe('ai_memory (non-authoritative, unchanged)', () => {
-  test('owner read/write ok, others denied', async () => {
-    await assertSucceeds(setDoc(doc(db('alice'), 'ai_memory/alice'), { goals: ['x'] }, { merge: true }));
-    await assertSucceeds(setDoc(doc(db('alice'), 'ai_memory/alice/careers/software_engineer'), { xp: 1 }));
-    await assertFails(setDoc(doc(db('bob'), 'ai_memory/alice'), { goals: ['x'] }, { merge: true }));
-  });
-});
-
-describe('saved_jobs and applications (unchanged behaviour)', () => {
-  test('get on a non-existent own-prefixed doc succeeds (existence check)', async () => {
-    await assertSucceeds(getDoc(doc(db('alice'), 'saved_jobs/alice_newjob')));
-    await assertSucceeds(getDoc(doc(db('alice'), 'applications/alice_newjob')));
-  });
-  test("get on a non-existent doc with another user's prefix is denied", async () => {
-    await assertFails(getDoc(doc(db('alice'), 'saved_jobs/bob_newjob')));
-  });
-  test('create must carry own userId', async () => {
-    await assertSucceeds(setDoc(doc(db('alice'), 'saved_jobs/alice_job2'), { userId: 'alice', jobId: 'job2' }));
-    await assertFails(setDoc(doc(db('alice'), 'saved_jobs/alice_job3'), { userId: 'bob', jobId: 'job3' }));
-    await assertSucceeds(setDoc(doc(db('alice'), 'applications/alice_job2'),
-      { userId: 'alice', jobId: 'job2', status: 'applied', appliedAt: serverTimestamp() }));
-    await assertFails(setDoc(doc(db('alice'), 'applications/alice_job9'), { userId: 'bob' }));
-  });
-  test('oversized cover letter denied on create AND update', async () => {
-    await assertFails(setDoc(doc(db('alice'), 'applications/alice_job4'),
-      { userId: 'alice', coverLetter: 'x'.repeat(10001) }));
-    await assertFails(updateDoc(doc(db('alice'), 'applications/alice_job1'),
-      { coverLetter: 'x'.repeat(10001) }));
-    await assertSucceeds(updateDoc(doc(db('alice'), 'applications/alice_job1'), { coverLetter: 'updated' }));
-  });
-  test('userId cannot be reassigned', async () => {
-    await assertFails(updateDoc(doc(db('alice'), 'applications/alice_job1'), { userId: 'bob' }));
-  });
-  test('list requires userId filter; other users blocked', async () => {
-    await assertSucceeds(getDocs(query(collection(db('alice'), 'saved_jobs'), where('userId', '==', 'alice'))));
-    await assertFails(getDocs(collection(db('alice'), 'saved_jobs')));
-    await assertFails(getDocs(query(collection(db('bob'), 'applications'), where('userId', '==', 'alice'))));
-  });
-  test("bob cannot update or delete alice's records", async () => {
-    await assertFails(updateDoc(doc(db('bob'), 'saved_jobs/alice_job1'), { jobId: 'x' }));
-    await assertFails(deleteDoc(doc(db('bob'), 'applications/alice_job1')));
-    await assertSucceeds(deleteDoc(doc(db('alice'), 'saved_jobs/alice_job1')));
-  });
-});
+Expected result when the rules are correct: every test reports "ok", the summary
+shows "fail 0", and the command exits with code 0. If firestore.rules has a
+syntax error the emulator reports it while loading the rules and every test fails.
+*/

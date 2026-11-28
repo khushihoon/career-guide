@@ -8,6 +8,8 @@ import '../lib/data/courses/course_generator_config.dart';
 import '../lib/services/local_course_generator.dart';
 import 'api_security_guard.dart';
 import 'firestore_rest_store.dart';
+import 'reward_gateway_core.dart';
+import 'reward_gateway_http_routes.dart';
 import 'xp_gateway_core.dart';
 import 'xp_gateway_http_routes.dart';
 
@@ -18,44 +20,44 @@ import 'xp_gateway_http_routes.dart';
 ///   POST /generate-course      -> {success, mock, request, course}
 ///   POST /generate-lesson-list -> {success, mock, request, lessonList}
 ///   POST /claude/messages      -> {success, content, stopReason, usage}
+///   POST /xp/course-event, /xp/complete-goal       (Phase 3 XP gateway)
+///   POST /rewards/daily-box | check-in | milestone
+///        /rewards/surprise | activity              (reward gateway)
 ///   errors                     -> {success:false, error}
 ///
-/// PHASE 2 SECURITY HARDENING
+/// REVISION NOTE (reward gateway)
+///  * The reward routes are served by RewardGatewayHttpRoutes and share the
+///    SAME privileged Firestore store and the SAME enable switch as the XP
+///    gateway (XP_GATEWAY_ENABLED=true). No new environment variable.
+///  * They go through the same guard order as every protected route:
+///    per-IP limit -> Firebase Auth (forced) -> App Check -> per-user limit.
+///    The UID passed to the gateway comes only from the verified token.
+///  * Everything else in this file is unchanged from the Phase 2 hardening.
+///
+/// PHASE 2 SECURITY HARDENING (unchanged)
 ///  * Authentication and App Check are verified by the shared
 ///    [ApiSecurityGuard] (backend/api_security_guard.dart), which REUSES
-///    FirebaseTokenVerifier and FirebaseAppCheckVerifier. This file no longer
-///    contains its own token verification.
+///    FirebaseTokenVerifier and FirebaseAppCheckVerifier.
 ///  * Status codes: 401 invalid credentials, 429 rate/quota, 503 verification
 ///    or provider outage / global AI cap (clients fall back to free local
 ///    content on any non-200).
 ///  * CAREER_GUIDE_ENV must be production | staging | development. Production
 ///    ALWAYS enforces Firebase Auth + App Check; nothing can disable that.
 ///  * /generate-course and /generate-lesson-list NO LONGER forward the
-///    client-supplied `prompt` to OpenAI. The `prompt` field is still accepted
-///    (so existing app versions keep working) but IGNORED. The server builds
-///    its own prompt from validated structured fields, and only for
-///    careers/levels/lessons that the server's own curriculum supports (the
-///    free LocalCourseGenerator is used as the allow-list).
-///  * Paid OpenAI/Claude calls are protected by: per-user daily quotas, a
-///    global daily cap, a global and a per-user in-flight cap, a server-side
-///    maximum output-token limit, a shared cache of generated course content
-///    (identical requests are answered from the cache and coalesced into one
-///    paid call), tighter body limits and a body-read timeout.
-///  * /claude/messages: the server prepends its own scope instruction to the
-///    system prompt, clamps output tokens and total input size. NOTE: the chat
-///    contract (client sends `system` and `messages`) is kept so the Copilot
-///    keeps working; a fully fixed "allowed operations" list for chat needs
-///    the Copilot client code (see the change notes).
-///  * Shared cache is poisoning-resistant: every client label that shapes the
-///    AI prompt (career title, level title, difficulty) is part of the cache
-///    key, so one user can never influence content served to another user.
-///  * Error bodies never include provider details (providerStatus removed).
+///    client-supplied `prompt` to OpenAI. The server builds its own prompt
+///    from validated structured fields, only for careers/levels/lessons the
+///    server's own curriculum supports.
+///  * Paid OpenAI/Claude calls are protected by per-user daily quotas, a
+///    global daily cap, global and per-user in-flight caps, a server-side
+///    output-token limit, a shared poisoning-resistant content cache,
+///    tighter body limits and a body-read timeout.
+///  * /claude/messages: the server prepends its own scope instruction,
+///    clamps output tokens and total input size.
+///  * Error bodies never include provider details.
 ///  * Rate limiting and quotas are IN-MEMORY: they reset on restart and are
-///    not shared between instances. They are burst protection, not
-///    distributed billing-grade protection. Also set hard spend limits in the
-///    OpenAI and Anthropic dashboards.
+///    not shared between instances.
 ///
-/// Environment (see the delivery notes for the complete table):
+/// Environment:
 ///   CAREER_GUIDE_ENV (required), PORT, ANTHROPIC_API_KEY, OPENAI_API_KEY,
 ///   FIREBASE_WEB_API_KEY, FIREBASE_PROJECT_ID, FIREBASE_PROJECT_NUMBER,
 ///   APP_CHECK_ALLOWED_APP_IDS, APP_CHECK_MODE, APP_CHECK_MONITOR_UNTIL,
@@ -65,7 +67,8 @@ import 'xp_gateway_http_routes.dart';
 ///   COURSE_AI_DAILY_LIMIT, AI_GLOBAL_DAILY_LIMIT, AI_MAX_IN_FLIGHT,
 ///   AI_USER_MAX_IN_FLIGHT, COURSE_CACHE_TTL_SECONDS,
 ///   OPENAI_MAX_OUTPUT_TOKENS_COURSE, OPENAI_MAX_OUTPUT_TOKENS_LESSON_LIST,
-///   CLAUDE_MAX_OUTPUT_TOKENS, CLAUDE_MAX_TOTAL_CHARS.
+///   CLAUDE_MAX_OUTPUT_TOKENS, CLAUDE_MAX_TOTAL_CHARS,
+///   XP_GATEWAY_ENABLED, XP_FIRESTORE_CREDENTIALS.
 class CourseGeneratorApi {
   static const String openAiUrl = 'https://api.openai.com/v1/chat/completions';
   static const String anthropicUrl = 'https://api.anthropic.com/v1/messages';
@@ -76,6 +79,7 @@ class CourseGeneratorApi {
   static SecurityConfig? _config;
   static ApiSecurityGuard? _guard;
   static XpGatewayHttpRoutes? _xpRoutes;
+  static RewardGatewayHttpRoutes? _rewardRoutes;
 
   /// Shared cache of generated (validated) course / lesson-list JSON, keyed by
   /// the validated request identity. Content does not depend on the user.
@@ -167,19 +171,25 @@ class CourseGeneratorApi {
         guard ?? ApiSecurityGuard(config: config, log: (m) => stderr.writeln(m));
     _contentCache.clear();
 
-    // XP writes are disabled unless explicitly enabled on the server.
-    // The UID passed to the gateway is taken only from ApiSecurityGuard after
-    // Firebase ID-token verification. Never read a UID from request JSON.
+    // XP and reward writes are disabled unless explicitly enabled on the
+    // server. Both gateways share ONE privileged Firestore store. The UID
+    // passed to a gateway is taken only from ApiSecurityGuard after Firebase
+    // ID-token verification. Never read a UID from request JSON.
     _xpRoutes = null;
+    _rewardRoutes = null;
     if (_envStr('XP_GATEWAY_ENABLED').toLowerCase() == 'true') {
+      final store = FirestoreRestStore.fromEnvironment(_env);
       _xpRoutes = XpGatewayHttpRoutes(
         XpGateway(
-          store: FirestoreRestStore.fromEnvironment(_env),
+          store: store,
           config: const XpGatewayConfig(
             projectPolicy: ProjectXpPolicy.disabled,
           ),
           clock: clock,
         ),
+      );
+      _rewardRoutes = RewardGatewayHttpRoutes(
+        RewardGateway(store: store, clock: clock),
       );
     }
 
@@ -262,21 +272,24 @@ class CourseGeneratorApi {
       final xp = req.method == 'POST' &&
           (req.uri.path == '/xp/course-event' ||
               req.uri.path == '/xp/complete-goal');
-      if (!course && !lessons && !claude && !xp) {
+      final rewards = req.method == 'POST' &&
+          RewardGatewayHttpRoutes.isRewardPath(req.uri.path);
+      if (!course && !lessons && !claude && !xp && !rewards) {
         await _send(
             req, 404, {'success': false, 'error': 'Endpoint not found.'});
         return;
       }
 
       // Per-IP limit -> Firebase Auth -> App Check -> per-user limit.
-      // Claude ALWAYS requires a Firebase token (even in development).
+      // Claude, XP and reward routes ALWAYS require a Firebase token (even in
+      // development).
       final decision = await guard.authorize(
         clientIp: ip,
         authorizationHeader: req.headers.value(HttpHeaders.authorizationHeader),
         appCheckHeader: req.headers.value('x-firebase-appcheck'),
-        bucket: claude ? 'claude' : (xp ? 'xp' : 'general'),
+        bucket: claude ? 'claude' : ((xp || rewards) ? 'xp' : 'general'),
         userPerMinute: claude ? _claudePerMinute : _coursePerMinute,
-        forceAuth: claude || xp,
+        forceAuth: claude || xp || rewards,
       );
       if (!decision.allowed) {
         if (decision.retryAfterSeconds > 0) {
@@ -303,6 +316,24 @@ class CourseGeneratorApi {
           req,
           verifiedUid: decision.uid,
           maxBodyBytes: _courseMaxBody,
+        );
+        return;
+      }
+
+      // Same for the reward adapter (it reads its own small, bounded body).
+      if (rewards) {
+        final routes = _rewardRoutes;
+        if (routes == null) {
+          await _send(req, 503, {
+            'success': false,
+            'error': 'Reward service is not enabled on this server.',
+          });
+          return;
+        }
+        await routes.handle(
+          req,
+          verifiedUid: decision.uid,
+          maxBodyBytes: 16384,
         );
         return;
       }
