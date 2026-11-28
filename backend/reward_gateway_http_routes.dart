@@ -10,6 +10,9 @@
 //   /rewards/milestone   {}
 //   /rewards/surprise    {"careerId": "...", "goalId": "..."}
 //   /rewards/activity    {"careerId": "...", "goalId": "..."}
+//   /quests/sync         {}
+//   /quests/claim        {"questId": "..."}
+//   /achievements/check  {}
 
 import 'dart:async';
 import 'dart:convert';
@@ -30,6 +33,9 @@ class RewardGatewayHttpRoutes {
     '/rewards/milestone',
     '/rewards/surprise',
     '/rewards/activity',
+    '/quests/sync',
+    '/quests/claim',
+    '/achievements/check',
   };
 
   /// True when [path] belongs to this adapter (used for route matching
@@ -66,35 +72,49 @@ class RewardGatewayHttpRoutes {
 
     try {
       final data = await _readJson(request, maxBodyBytes);
-      final RewardGatewayResult result;
+      final Map<String, dynamic> payload;
 
       switch (request.uri.path) {
         case '/rewards/daily-box':
-          result = await gateway.claimDailyBox(verifiedUid);
+          payload = (await gateway.claimDailyBox(verifiedUid)).toJson();
           break;
         case '/rewards/check-in':
-          result = await gateway.checkIn(verifiedUid);
+          payload = (await gateway.checkIn(verifiedUid)).toJson();
           break;
         case '/rewards/milestone':
-          result = await gateway.claimMilestone(verifiedUid);
+          payload = (await gateway.claimMilestone(verifiedUid)).toJson();
           break;
         case '/rewards/surprise':
-          result = await gateway.rollSurprise(
+          payload = (await gateway.rollSurprise(
             verifiedUid,
             GoalProofRequest.fromJson(data),
+          ))
+              .toJson();
+          break;
+        case '/rewards/activity':
+          payload = (await gateway.recordActivity(
+            verifiedUid,
+            GoalProofRequest.fromJson(data),
+          ))
+              .toJson();
+          break;
+        case '/quests/sync':
+          payload = await gateway.syncQuests(verifiedUid);
+          break;
+        case '/quests/claim':
+          payload = await gateway.claimQuest(
+            verifiedUid,
+            data['questId'] is String ? data['questId'] as String : '',
           );
           break;
-        default: // '/rewards/activity'
-          result = await gateway.recordActivity(
-            verifiedUid,
-            GoalProofRequest.fromJson(data),
-          );
+        default: // '/achievements/check'
+          payload = await gateway.checkAchievements(verifiedUid);
           break;
       }
 
       await _send(request, 200, <String, dynamic>{
         'success': true,
-        'result': result.toJson(),
+        'result': payload,
       });
     } on GatewayRejection catch (e) {
       await _send(request, e.status, <String, dynamic>{

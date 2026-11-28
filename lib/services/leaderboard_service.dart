@@ -5,17 +5,25 @@
 // Data access only:
 //   • Never awards XP
 //   • Never unlocks achievements, completes quests, or touches rewards
-//   • Never writes user progress — only mirrors caller-supplied XP into
-//     leaderboard documents
+//   • Never writes anything (see below)
 //
-// Reliability improvements over the previous version:
+// CHANGE IN THIS REVISION
+//   Under the Phase 3 Firestore rules the leaderboard is written ONLY by the
+//   trusted backend: the XP gateway and the reward gateway update
+//   leaderboard/global/entries/{uid} and the weekly entry in the same
+//   transaction that changes users/{uid}.totalXp. A client write would be
+//   denied, and — worse — a client-supplied XP number must never become a
+//   ranking. syncUserToLeaderboard() therefore keeps its signature (so no
+//   caller needs to change) but is a deliberate no-op: no network call, no
+//   failed write, no log noise.
+//
+//   Everything else (top lists, friends, rank) is unchanged: those are
+//   signed-in reads, which the rules still allow.
+//
+// Reliability notes (unchanged):
 //   • Weekly period is derived from UTC, so every user worldwide sees the
-//     same week ID (previously device-local, which could split a week).
-//   • Global + weekly sync is written in a single atomic Firestore batch.
-//   • Stale / out-of-order syncs are prevented via a Firestore
-//     transaction that refuses to overwrite newer XP with older XP.
-//   • Friends leaderboard safely chunks whereIn queries so large friend
-//     lists are not silently truncated.
+//     same week ID (matches the backend's weekly document path).
+//   • Friends leaderboard safely chunks whereIn queries.
 //   • Mapping is defensive against malformed numeric / string fields.
 // ══════════════════════════════════════════════════════════════════════
 
@@ -30,18 +38,15 @@ class LeaderboardService {
   /// friend lists into safe batches.
   static const int _whereInChunkSize = 30;
 
-  /// Bounds for the `limit` parameter on top-N queries. Prevents invalid
-  /// or wasteful queries while preserving normal existing usage.
+  /// Bounds for the `limit` parameter on top-N queries.
   static const int _minLimit = 1;
   static const int _maxLimit = 100;
 
   // ── Sync current user's XP to leaderboard ─────────────────────────
   //
-  // Atomic across global + weekly via a Firestore transaction that also
-  // refuses to regress a user's XP. If a newer sync already wrote a
-  // higher totalXp than this call is trying to write, the write is
-  // skipped for that document instead of overwriting newer data with
-  // older data.
+  // Intentional no-op. The server owns the leaderboard (see header). The
+  // parameters are kept so existing call sites compile unchanged; none of
+  // them is ever sent anywhere.
   Future<void> syncUserToLeaderboard({
     required String uid,
     required String displayName,
@@ -49,79 +54,7 @@ class LeaderboardService {
     required int totalXp,
     required int level,
     required int weeklyXp,
-  }) async {
-    if (uid.isEmpty) return;
-
-    final safeTotalXp = totalXp < 0 ? 0 : totalXp;
-    final safeWeeklyXp = weeklyXp < 0 ? 0 : weeklyXp;
-    final safeLevel = level < 1 ? 1 : level;
-
-    final globalRef = _db
-        .collection('leaderboard')
-        .doc('global')
-        .collection('entries')
-        .doc(uid);
-
-    final weekId = _currentWeekIdUtc();
-    final weeklyRef = _db
-        .collection('leaderboard')
-        .doc('weekly_$weekId')
-        .collection('entries')
-        .doc(uid);
-
-    final nowMs = DateTime.now().millisecondsSinceEpoch;
-
-    try {
-      await _db.runTransaction((tx) async {
-        // Read both current entries so we can compare against the newest
-        // XP already persisted.
-        final globalSnap = await tx.get(globalRef);
-        final weeklySnap = await tx.get(weeklyRef);
-
-        final currentGlobalXp = _readInt(globalSnap.data()?['totalXp']);
-        final currentWeeklyXp = _readInt(
-            weeklySnap.data()?['xp'] ?? weeklySnap.data()?['weeklyXp']);
-
-        // Skip writes that would only move XP backwards. Equality is
-        // still allowed so name/photo/level updates can flow through.
-        final globalShouldWrite = safeTotalXp >= currentGlobalXp;
-        final weeklyShouldWrite = safeWeeklyXp >= currentWeeklyXp;
-
-        if (!globalShouldWrite && !weeklyShouldWrite) {
-          return;
-        }
-
-        if (globalShouldWrite) {
-          final globalEntry = <String, dynamic>{
-            'displayName': displayName.isEmpty ? 'Learner' : displayName,
-            if (photoUrl != null) 'photoUrl': photoUrl,
-            'totalXp': safeTotalXp,
-            'level': safeLevel,
-            'weeklyXp': safeWeeklyXp,
-            'updatedAt': nowMs,
-          };
-          tx.set(globalRef, globalEntry, SetOptions(merge: true));
-        }
-
-        if (weeklyShouldWrite) {
-          final weeklyEntry = <String, dynamic>{
-            'displayName': displayName.isEmpty ? 'Learner' : displayName,
-            if (photoUrl != null) 'photoUrl': photoUrl,
-            'totalXp': safeTotalXp,
-            'level': safeLevel,
-            'weeklyXp': safeWeeklyXp,
-            'xp': safeWeeklyXp,
-            'updatedAt': nowMs,
-          };
-          tx.set(weeklyRef, weeklyEntry, SetOptions(merge: true));
-        }
-      });
-    } catch (e) {
-      // Never crash the caller because of a leaderboard sync issue. Log
-      // without exposing sensitive info.
-      debugPrint('LeaderboardService.syncUserToLeaderboard failed: $e');
-    }
-  }
+  }) async {}
 
   // ── Fetch global top ───────────────────────────────────────────────
   Future<List<LeaderboardEntry>> fetchGlobalTop({
@@ -178,8 +111,6 @@ class LeaderboardService {
   }) async {
     if (uid.isEmpty && friendUids.isEmpty) return const [];
 
-    // Build the de-duplicated UID set: always include the caller first,
-    // then every non-empty, valid friend UID.
     final uniqueUids = <String>{};
     if (uid.isNotEmpty) uniqueUids.add(uid);
     for (final f in friendUids) {
@@ -206,7 +137,6 @@ class LeaderboardService {
             .where(FieldPath.documentId, whereIn: chunk)
             .get();
 
-        // Preserve current-user identification on every chunk.
         entries.addAll(_mapEntries(snap.docs, uid));
       }
 
@@ -221,10 +151,8 @@ class LeaderboardService {
   // ── Current user's rank in global ─────────────────────────────────
   //
   // Competition-style ranking: number of users with strictly greater XP
-  // plus one. Ties share the same rank (two users at 1000 XP are both
-  // rank 1). Uses a bounded count query, never downloads the full list.
-  //
-  // `uid` is preserved for backward compatibility with existing callers.
+  // plus one. Ties share the same rank. Uses a bounded count query, never
+  // downloads the full list. `uid` is preserved for backward compatibility.
   Future<int> getCurrentUserRank(String uid, int userXp) async {
     final safeXp = userXp < 0 ? 0 : userXp;
     try {
@@ -309,13 +237,10 @@ class LeaderboardService {
     return requested;
   }
 
-  /// Week identifier derived from a consistent UTC Monday. Produces the
-  /// same `YYYY_M_D` shape as before, so existing weekly collections keep
-  /// working without migration; only the reference frame changes from
-  /// device-local to UTC so every user worldwide sees the same week.
+  /// Week identifier derived from a consistent UTC Monday. Same
+  /// `YYYY_M_D` shape as the backend's weekly document path.
   String _currentWeekIdUtc() {
     final nowUtc = DateTime.now().toUtc();
-    // DateTime.weekday: Mon=1 ... Sun=7
     final mondayUtc = DateTime.utc(
       nowUtc.year,
       nowUtc.month,

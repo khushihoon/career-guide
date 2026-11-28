@@ -15,6 +15,9 @@
 //   /rewards/milestone   {}
 //   /rewards/surprise    {"careerId": "...", "goalId": "..."}
 //   /rewards/activity    {"careerId": "...", "goalId": "..."}
+//   /quests/sync         {}
+//   /quests/claim        {"questId": "..."}
+//   /achievements/check  {}
 // Response: {"success": true, "result": {...}}
 
 import 'dart:async';
@@ -115,6 +118,15 @@ class RewardGatewayClient {
         'careerId': careerId,
         'goalId': goalId,
       });
+
+  static Future<Map<String, dynamic>> syncQuests() =>
+      _post('/quests/sync', const <String, dynamic>{});
+
+  static Future<Map<String, dynamic>> claimQuest(String questId) =>
+      _post('/quests/claim', <String, dynamic>{'questId': questId});
+
+  static Future<Map<String, dynamic>> checkAchievements() =>
+      _post('/achievements/check', const <String, dynamic>{});
 
   /// Called by XpGatewayGoalClient after the XP gateway confirms a completed
   /// goal. Records the streak/counters on the server (best effort — a

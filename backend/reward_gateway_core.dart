@@ -32,6 +32,10 @@
 //   One roll per real goal completion (marker document) and at most one
 //   reward per day (rewards/{uid}.surpriseRollDate).
 //
+// QUESTS & ACHIEVEMENTS (same class, same store)
+//   syncQuests / claimQuest / checkAchievements. Progress and unlocks are
+//   derived from server data only; the client sends at most a quest id.
+//
 // SERVER-ONLY SUPPORT DOCUMENTS (not readable by clients)
 //   rewards/{uid}/markers/{id}   idempotency markers
 //   rewards/{uid}/counters/{id}  per-day / week / month verified goal counts
@@ -278,6 +282,246 @@ class _Surprise {
   final double? multiplier;
   final int? hours;
 }
+
+// ── quests & achievements: server-owned definitions ───────────────────
+//
+// Quest ids / titles / rewards / targets mirror the app's QuestService
+// defaults EXACTLY (same ids, so stored claimedQuestIds history and the UI
+// keep working). Progress is derived ONLY from server data:
+//   * verified goal counters  rewards/{uid}/counters/{day|week|month}_*
+//     (written by recordActivity, one count per real goal event)
+//   * rewards/{uid}.lastCheckInOn  (written by checkIn)
+//   * the server-owned streak
+// A client can neither report progress nor claim a reward it has not earned.
+
+/// ISO-8601 week number (1-53) of a UTC calendar date.
+int _isoWeek(DateTime date) {
+  final d = DateTime.utc(date.year, date.month, date.day);
+  final thursday = d.add(Duration(days: 4 - d.weekday));
+  final isoYear = thursday.year;
+  final jan4 = DateTime.utc(isoYear, 1, 4);
+  final week1Mon = jan4.subtract(Duration(days: jan4.weekday - 1));
+  return (thursday.difference(week1Mon).inDays ~/ 7) + 1;
+}
+
+String _questDateKey(DateTime d) => '${d.year}${d.month}${d.day}';
+String _questWeekKey(DateTime d) => '${d.year}W${_isoWeek(d)}';
+String _questMonthKey(DateTime d) => '${d.year}M${d.month}';
+
+class _QuestDef {
+  const _QuestDef({
+    required this.id,
+    required this.bucket,
+    required this.title,
+    required this.description,
+    required this.xp,
+    required this.target,
+    required this.expiresAtMs,
+    required this.kind,
+    required this.isAi,
+  });
+
+  final String id;
+
+  /// 'daily' | 'weekly' | 'monthly' (also the QuestType name).
+  final String bucket;
+  final String title;
+  final String description;
+  final int xp;
+  final int target;
+  final int expiresAtMs;
+
+  /// goals_day | goals_week | goals_month | checkin | streak
+  final String kind;
+  final bool isAi;
+}
+
+class _QuestInputs {
+  const _QuestInputs({
+    required this.goalsDay,
+    required this.goalsWeek,
+    required this.goalsMonth,
+    required this.checkedIn,
+    required this.streak,
+  });
+
+  final int goalsDay;
+  final int goalsWeek;
+  final int goalsMonth;
+  final bool checkedIn;
+  final int streak;
+}
+
+int _questProgress(_QuestDef q, _QuestInputs i) {
+  final int raw;
+  switch (q.kind) {
+    case 'goals_day':
+      raw = i.goalsDay;
+      break;
+    case 'goals_week':
+      raw = i.goalsWeek;
+      break;
+    case 'goals_month':
+      raw = i.goalsMonth;
+      break;
+    case 'checkin':
+      raw = i.checkedIn ? 1 : 0;
+      break;
+    case 'streak':
+      raw = i.streak;
+      break;
+    default:
+      raw = 0;
+  }
+  if (raw < 0) return 0;
+  return raw > q.target ? q.target : raw;
+}
+
+/// The quest set for the CURRENT reward period. [today] is the reward-day
+/// date (UTC midnight representing the IST calendar day).
+List<_QuestDef> _buildQuestDefs(DateTime today, Duration offset) {
+  int ms(DateTime istMidnight) =>
+      istMidnight.subtract(offset).millisecondsSinceEpoch;
+
+  final dayExpires = ms(today.add(const Duration(days: 1))) - 1000;
+  final monday = today.subtract(Duration(days: today.weekday - 1));
+  final weekExpires = ms(monday.add(const Duration(days: 7))) - 1000;
+  final monthExpires = ms(DateTime.utc(today.year, today.month + 1, 1)) - 1000;
+
+  final dk = _questDateKey(today);
+  final wk = _questWeekKey(today);
+  final mk = _questMonthKey(today);
+
+  return <_QuestDef>[
+    _QuestDef(
+      id: 'daily_goals_3_$dk',
+      bucket: 'daily',
+      title: 'Triple Threat',
+      description: 'Complete 3 daily goals today',
+      xp: 60,
+      target: 3,
+      expiresAtMs: dayExpires,
+      kind: 'goals_day',
+      isAi: true,
+    ),
+    _QuestDef(
+      id: 'daily_checkin_$dk',
+      bucket: 'daily',
+      title: 'Show Up',
+      description: 'Open the app and check in today',
+      xp: 20,
+      target: 1,
+      expiresAtMs: dayExpires,
+      kind: 'checkin',
+      isAi: false,
+    ),
+    _QuestDef(
+      id: 'daily_streak_$dk',
+      bucket: 'daily',
+      title: 'Keep the Fire',
+      description: 'Maintain your learning streak',
+      xp: 30,
+      target: 1,
+      expiresAtMs: dayExpires,
+      kind: 'streak',
+      isAi: false,
+    ),
+    _QuestDef(
+      id: 'weekly_goals_15_$wk',
+      bucket: 'weekly',
+      title: 'Weekly Warrior',
+      description: 'Complete 15 goals this week',
+      xp: 300,
+      target: 15,
+      expiresAtMs: weekExpires,
+      kind: 'goals_week',
+      isAi: true,
+    ),
+    _QuestDef(
+      id: 'weekly_streak_5_$wk',
+      bucket: 'weekly',
+      title: 'Consistency King',
+      description: 'Maintain streak for 5 days this week',
+      xp: 200,
+      target: 5,
+      expiresAtMs: weekExpires,
+      kind: 'streak',
+      isAi: false,
+    ),
+    _QuestDef(
+      id: 'monthly_goals_50_$mk',
+      bucket: 'monthly',
+      title: 'Monthly Milestone',
+      description: 'Complete 50 goals this month',
+      xp: 1000,
+      target: 50,
+      expiresAtMs: monthExpires,
+      kind: 'goals_month',
+      isAi: true,
+    ),
+    _QuestDef(
+      id: 'monthly_streak_20_$mk',
+      bucket: 'monthly',
+      title: 'Iron Will',
+      description: 'Maintain a 20-day streak this month',
+      xp: 750,
+      target: 20,
+      expiresAtMs: monthExpires,
+      kind: 'streak',
+      isAi: false,
+    ),
+  ];
+}
+
+/// Same field names as the app's Quest.toMap().
+Map<String, dynamic> _questMap(
+  _QuestDef q,
+  int progress,
+  bool completed,
+  bool claimed,
+) =>
+    <String, dynamic>{
+      'id': q.id,
+      'title': q.title,
+      'description': q.description,
+      'type': q.bucket,
+      'status': completed ? 'completed' : 'active',
+      'xpReward': q.xp,
+      'progressCurrent': progress,
+      'progressTarget': q.target,
+      'expiresAt': q.expiresAtMs,
+      'isAiGenerated': q.isAi,
+      'rewardClaimed': claimed,
+    };
+
+// Achievements. Ids / XP / targets mirror AchievementCatalog and the old
+// AchievementService rule table. 'skill_mastered' and 'top_10_global' had no
+// rule before and still have none (they stay locked).
+class _AchDef {
+  const _AchDef(this.id, this.xp, this.target, this.signal);
+  final String id;
+  final int xp;
+  final int target;
+
+  /// profile | roadmap | goals | streak | level
+  final String signal;
+}
+
+const List<_AchDef> _achievementDefs = <_AchDef>[
+  _AchDef('profile_complete', 25, 1, 'profile'),
+  _AchDef('first_goal', 25, 1, 'goals'),
+  _AchDef('goals_5', 25, 5, 'goals'),
+  _AchDef('goals_25', 75, 25, 'goals'),
+  _AchDef('goals_100', 200, 100, 'goals'),
+  _AchDef('roadmap_started', 75, 1, 'roadmap'),
+  _AchDef('three_day_streak', 25, 3, 'streak'),
+  _AchDef('week_streak', 75, 7, 'streak'),
+  _AchDef('month_streak', 200, 30, 'streak'),
+  _AchDef('hundred_day_streak', 500, 100, 'streak'),
+  _AchDef('level_5', 75, 5, 'level'),
+  _AchDef('level_10', 200, 10, 'level'),
+  _AchDef('level_20', 500, 20, 'level'),
+];
 
 // ── the gateway ───────────────────────────────────────────────────────
 
@@ -847,6 +1091,329 @@ class RewardGateway {
         reason: streakChanged ? 'streak_updated' : 'goal_counted',
         streak: streak,
       );
+    });
+  }
+
+  // ═══ QUESTS ════════════════════════════════════════════════════════
+
+  Future<_QuestInputs> _readQuestInputs(
+    XpTx tx,
+    String uid,
+    DateTime today,
+    Json? state,
+  ) async {
+    final day = await tx.get('rewards/$uid/counters/day_${_dayKey(today)}');
+    final week = await tx.get('rewards/$uid/counters/${_weekKey(today)}');
+    final month = await tx.get('rewards/$uid/counters/${_monthKey(today)}');
+    return _QuestInputs(
+      goalsDay: _readInt(day?['goals']),
+      goalsWeek: _readInt(week?['goals']),
+      goalsMonth: _readInt(month?['goals']),
+      checkedIn: state?['lastCheckInOn'] == _dayKey(today),
+      streak: _effectiveStreak(state, today),
+    );
+  }
+
+  Map<String, Json> _storedQuests(Json? doc) {
+    final out = <String, Json>{};
+    for (final key in const <String>['daily', 'weekly', 'monthly']) {
+      final raw = doc?[key];
+      if (raw is! List) continue;
+      for (final e in raw) {
+        if (e is Map && e['id'] is String) {
+          out[e['id'] as String] = Map<String, dynamic>.from(e);
+        }
+      }
+    }
+    return out;
+  }
+
+  /// Builds (and persists) the quest set for the current period. Progress is
+  /// derived from server data only and never goes backwards within a period;
+  /// "completed" is sticky. claimedQuestIds is never touched here.
+  Future<Json> syncQuests(String uid) async {
+    _checkUid(uid);
+    final today = _today(_clock().toUtc());
+    final defs = _buildQuestDefs(today, dayOffset);
+    final questsPath = 'quests/$uid';
+
+    return store.runTransaction<Json>((tx) async {
+      final doc = await tx.get(questsPath);
+      final state = await tx.get('rewards/$uid');
+      final inputs = await _readQuestInputs(tx, uid, today, state);
+      final claimed = _stringList(doc?['claimedQuestIds']).toSet();
+      final stored = _storedQuests(doc);
+
+      final daily = <Map<String, dynamic>>[];
+      final weekly = <Map<String, dynamic>>[];
+      final monthly = <Map<String, dynamic>>[];
+
+      for (final def in defs) {
+        final prev = stored[def.id];
+        final computed = _questProgress(def, inputs);
+        final progress =
+            math.max(_readInt(prev?['progressCurrent']), computed)
+                .clamp(0, def.target)
+                .toInt();
+        final completed =
+            prev?['status'] == 'completed' || progress >= def.target;
+        final map = _questMap(def, progress, completed, claimed.contains(def.id));
+        if (def.bucket == 'daily') {
+          daily.add(map);
+        } else if (def.bucket == 'weekly') {
+          weekly.add(map);
+        } else {
+          monthly.add(map);
+        }
+      }
+
+      tx.merge(questsPath, <String, dynamic>{
+        'daily': daily,
+        'weekly': weekly,
+        'monthly': monthly,
+      });
+
+      return <String, dynamic>{
+        'quests': <Map<String, dynamic>>[...daily, ...weekly, ...monthly],
+      };
+    });
+  }
+
+  /// Claims a quest reward. Completion is re-derived from server data; the
+  /// client only names the quest. Result `status` uses the app's
+  /// QuestClaimResult names: awarded | alreadyClaimed | notCompleted |
+  /// notFound | expired | invalidReward.
+  Future<Json> claimQuest(String uid, String questId) async {
+    _checkUid(uid);
+    final id = _clean(questId, 120);
+    if (id == null) {
+      throw const GatewayRejection(
+          400, 'bad_request', 'questId is required.');
+    }
+    final nowUtc = _clock().toUtc();
+    final today = _today(nowUtc);
+    final defs = _buildQuestDefs(today, dayOffset);
+    final questsPath = 'quests/$uid';
+
+    return store.runTransaction<Json>((tx) async {
+      final doc = await tx.get(questsPath);
+      final state = await tx.get('rewards/$uid');
+      final inputs = await _readQuestInputs(tx, uid, today, state);
+      final claimed = _stringList(doc?['claimedQuestIds']).toSet();
+      final stored = _storedQuests(doc);
+
+      final matches = defs.where((d) => d.id == id).toList();
+      if (matches.isEmpty) {
+        // Not part of the current period: old (expired) or unknown.
+        return <String, dynamic>{
+          'status': stored.containsKey(id) ? 'expired' : 'notFound',
+        };
+      }
+      final def = matches.first;
+
+      if (claimed.contains(id)) {
+        return <String, dynamic>{'status': 'alreadyClaimed'};
+      }
+
+      final computed = _questProgress(def, inputs);
+      final completed =
+          stored[id]?['status'] == 'completed' || computed >= def.target;
+      if (!completed) {
+        return <String, dynamic>{
+          'status': 'notCompleted',
+          'progress': computed,
+          'target': def.target,
+        };
+      }
+
+      if (def.xp <= 0) {
+        tx.arrayUnion(questsPath, 'claimedQuestIds', <String>[id]);
+        return <String, dynamic>{'status': 'invalidReward'};
+      }
+
+      final userDoc = await tx.get('users/$uid');
+      final weeklyDoc = await tx.get(_weeklyPath(uid, nowUtc));
+
+      tx.arrayUnion(questsPath, 'claimedQuestIds', <String>[id]);
+      final total = _credit(
+        tx,
+        uid: uid,
+        userDoc: userDoc,
+        weeklyDoc: weeklyDoc,
+        xp: def.xp,
+        nowUtc: nowUtc,
+      );
+      tx.merge('rewards/$uid/history/${safeDocId('quest_$id')}',
+          <String, dynamic>{
+        'type': 'xp',
+        'xpAmount': def.xp,
+        'source': 'quest',
+        'message': 'Quest complete: ${def.title}',
+        'timestamp': nowUtc.toIso8601String(),
+      });
+
+      return <String, dynamic>{
+        'status': 'awarded',
+        'questId': id,
+        'xp': def.xp,
+        'totalXp': total,
+        'title': def.title,
+      };
+    });
+  }
+
+  // ═══ ACHIEVEMENTS ══════════════════════════════════════════════════
+
+  int _achievementValue(
+    _AchDef def, {
+    required bool hasProfile,
+    required bool hasRoadmap,
+    required int goals,
+    required int streak,
+    required int level,
+  }) {
+    final int raw;
+    switch (def.signal) {
+      case 'profile':
+        raw = hasProfile ? 1 : 0;
+        break;
+      case 'roadmap':
+        raw = hasRoadmap ? 1 : 0;
+        break;
+      case 'goals':
+        raw = goals;
+        break;
+      case 'streak':
+        raw = streak;
+        break;
+      case 'level':
+        raw = level;
+        break;
+      default:
+        raw = 0;
+    }
+    if (raw < 0) return 0;
+    return raw > def.target ? def.target : raw;
+  }
+
+  /// Evaluates every achievement from SERVER-owned signals and pays each
+  /// new unlock exactly once. The client sends nothing.
+  ///
+  /// Signals: users.totalGoalsCompleted and totalXp (server-owned), the
+  /// server streak (best of current and longest), and — for the two
+  /// "profile" / "roadmap" achievements only — the existence of the user's
+  /// own Copilot documents (client-written, so those two small one-time
+  /// rewards remain the only client-influenced signals).
+  Future<Json> checkAchievements(String uid) async {
+    _checkUid(uid);
+    final nowUtc = _clock().toUtc();
+    final today = _today(nowUtc);
+    final achPath = 'achievements/$uid';
+
+    return store.runTransaction<Json>((tx) async {
+      final doc = await tx.get(achPath);
+      final userDoc = await tx.get('users/$uid');
+      final state = await tx.get('rewards/$uid');
+      final weeklyDoc = await tx.get(_weeklyPath(uid, nowUtc));
+
+      final career = await tx.get('users/$uid/copilot/career_context');
+      final rawCareer = career?['careerId'];
+      final careerId = rawCareer is String ? safeDocId(rawCareer) : '';
+      final legacyProfile = await tx.get('users/$uid/copilot/skill_profile');
+      final legacyRoadmap = await tx.get('users/$uid/copilot/roadmap');
+      final scopedProfile = careerId.isEmpty
+          ? null
+          : await tx.get('users/$uid/copilot/skill_profile_$careerId');
+      final scopedRoadmap = careerId.isEmpty
+          ? null
+          : await tx.get('users/$uid/copilot/roadmap_$careerId');
+
+      final totalXp = _readInt(userDoc?['totalXp']);
+      final goals = _readInt(userDoc?['totalGoalsCompleted']);
+      final streak = math.max(
+        _effectiveStreak(state, today),
+        _readInt(state?['longestStreak']),
+      );
+      final level = LevelSystem.levelFor(totalXp);
+      final hasProfile = scopedProfile != null || legacyProfile != null;
+      final hasRoadmap = scopedRoadmap != null || legacyRoadmap != null;
+
+      // Existing unlock history (kept exactly as stored).
+      final existing = <Map<String, dynamic>>[];
+      final have = <String>{};
+      final rawUnlocked = doc?['unlocked'];
+      if (rawUnlocked is List) {
+        for (final e in rawUnlocked) {
+          if (e is Map && e['id'] is String) {
+            final id = e['id'] as String;
+            if (have.add(id)) existing.add(Map<String, dynamic>.from(e));
+          }
+        }
+      }
+
+      final newly = <_AchDef>[];
+      final inProgress = <Map<String, dynamic>>[];
+      for (final def in _achievementDefs) {
+        if (have.contains(def.id)) continue;
+        final value = _achievementValue(
+          def,
+          hasProfile: hasProfile,
+          hasRoadmap: hasRoadmap,
+          goals: goals,
+          streak: streak,
+          level: level,
+        );
+        if (value >= def.target) {
+          newly.add(def);
+        } else {
+          inProgress.add(<String, dynamic>{
+            'id': def.id,
+            'progressCurrent': value,
+          });
+        }
+      }
+
+      final nowMs = nowUtc.millisecondsSinceEpoch;
+      final bonus = newly.fold<int>(0, (sum, a) => sum + a.xp);
+      final allUnlocked = <Map<String, dynamic>>[
+        ...existing,
+        for (final a in newly)
+          <String, dynamic>{'id': a.id, 'unlockedAt': nowMs},
+      ];
+
+      tx.merge(achPath, <String, dynamic>{
+        'unlocked': allUnlocked,
+        'inProgress': inProgress,
+      });
+
+      int? newTotal;
+      if (bonus > 0) {
+        newTotal = _credit(
+          tx,
+          uid: uid,
+          userDoc: userDoc,
+          weeklyDoc: weeklyDoc,
+          xp: bonus,
+          nowUtc: nowUtc,
+        );
+        for (final a in newly) {
+          tx.merge('rewards/$uid/history/achievement_${a.id}',
+              <String, dynamic>{
+            'type': 'xp',
+            'xpAmount': a.xp,
+            'source': 'achievement',
+            'message': 'Achievement unlocked: ${a.id}',
+            'timestamp': nowUtc.toIso8601String(),
+          });
+        }
+      }
+
+      return <String, dynamic>{
+        'unlocked': <Map<String, dynamic>>[
+          for (final a in newly) <String, dynamic>{'id': a.id, 'xpBonus': a.xp},
+        ],
+        if (newTotal != null) 'totalXp': newTotal,
+      };
     });
   }
 }
