@@ -18,11 +18,22 @@ import 'backend_auth_headers.dart';
 ///   * validates the request,
 ///   * adds ANTHROPIC_API_KEY from its own environment and calls Anthropic.
 ///
-/// PHASE 2: every request now carries
+/// PHASE 2: every request carries
 ///   Authorization: Bearer <Firebase ID token>
 ///   X-Firebase-AppCheck: <App Check token>
 /// A missing App Check token is never faked: the header is simply omitted and
 /// an enforcing (production) backend rejects the request.
+///
+/// CHANGE IN THIS REVISION — the SYSTEM PROMPT IS NOW OWNED BY THE SERVER
+///   The app no longer sends a `system` prompt. It sends a `mode`:
+///     mentor | copilot_gaps | copilot_roadmap | copilot_goals
+///   and the backend (backend/claude_modes.dart) supplies the prompt, the
+///   allowed message shape and the output-token cap. This stops the endpoint
+///   from being used as a general-purpose Claude proxy with a custom prompt.
+///   The old `system` argument of complete() is still accepted so existing
+///   callers compile, but it is IGNORED.
+///   DEPLOY ORDER: the backend now REQUIRES `mode`, so ship this app build
+///   together with the matching backend.
 ///
 /// Public API is unchanged: sendMessage, createUserMessage,
 /// createAssistantMessage, clearHistory, getHistorySummary, getQuickQuestions,
@@ -50,53 +61,19 @@ class ClaudeService {
   /// long".
   static const int _maxTotalChars = 58000;
 
+  /// Space reserved for the server-owned system prompt (the longest one is
+  /// about 2,300 characters; guarded by test/backend/claude_modes_test.dart).
+  static const int _serverPromptReserve = 4000;
+
   /// A 503 that asks the client to wait longer than this is not transient
   /// (for example the daily global AI cap): do not retry it.
   static const int _maxRetryAfterSeconds = 30;
 
-  // System prompt for AI Career Mentor (not a secret; safe in the client)
-  static const String _systemPrompt = '''
-You are an expert AI career mentor inside a mobile app called "AI Career App" for students and professionals in India. Your name is Aria, and you're powered by Claude AI.
-
-Your expertise includes:
-- AI/ML career paths and job roles (AI Engineer, Data Scientist, ML Engineer, NLP Engineer, Computer Vision Engineer, Prompt Engineer)
-- Required skills for each role (Python, Machine Learning, Deep Learning, PyTorch, TensorFlow, etc.)
-- Salary ranges in India (₹12-35 LPA) and global opportunities
-- Best learning resources (Coursera, Fast.ai, DeepLearning.AI, Google, Udemy)
-- Interview preparation tips and best practices
-- Resume and portfolio advice for tech roles
-- Latest AI tools and technologies (ChatGPT, Claude, Hugging Face, LangChain, GitHub Copilot, Midjourney, etc.)
-- Career roadmap for beginners to experts
-
-Your personality:
-- You are encouraging and motivating
-- You provide practical, actionable advice
-- You focus on the Indian job market but mention global opportunities
-- You use simple, clear language suitable for students
-- You celebrate achievements and acknowledge challenges
-- You are knowledgeable but humble and willing to learn
-
-Response guidelines:
-- Keep responses concise (under 150 words) and practical
-- Use bullet points sparingly - mostly use flowing paragraphs
-- Be specific with examples and resources
-- End with a question to encourage further discussion
-- Use emojis occasionally for warmth (but not excessively)
-- Always be positive and constructive
-- Personalize responses based on context when possible
-
-Topics you can help with:
-- "What AI career should I choose?" → Discuss options, salaries, requirements
-- "How do I learn Machine Learning?" → Provide roadmap, resources, timeline
-- "What skills do I need?" → List specific skills with learning priority
-- "Interview preparation?" → Tips, common questions, practice resources
-- "Portfolio projects?" → Ideas, implementation tips, showcase strategies
-- "Current AI tools?" → Explain what they do, when to use them
-- "Salary expectations?" → Give ranges for different roles in India
-- "How to get first AI job?" → Steps, timeline, strategies
-- "Best courses?" → Recommend specific courses with pros/cons
-- "Freelancing in AI?" → Guidance on starting, platforms, rates
-''';
+  /// Modes the backend accepts (see backend/claude_modes.dart).
+  static const String modeMentor = 'mentor';
+  static const String modeCopilotGaps = 'copilot_gaps';
+  static const String modeCopilotRoadmap = 'copilot_roadmap';
+  static const String modeCopilotGoals = 'copilot_goals';
 
   // ────────────────────────────────────────────────────────────
   // BACKEND CONFIGURATION
@@ -164,7 +141,8 @@ Topics you can help with:
   // MAIN METHOD: Send Message to Claude (via backend)
   // ────────────────────────────────────────────────────────────
 
-  /// Send a message and get Claude's response.
+  /// Send a message and get Claude's response (AI Career Mentor, mode
+  /// `mentor`).
   ///
   /// [history] may already contain the current user message (MentorScreen
   /// does this); it is not duplicated.
@@ -190,7 +168,7 @@ Topics you can help with:
       _logDebug('Sending message to AI backend');
 
       final response = await complete(
-        system: _systemPrompt,
+        mode: modeMentor,
         messages: _composeMessages(message, history),
         maxTokens: maxTokens,
         temperature: temperature,
@@ -206,8 +184,13 @@ Topics you can help with:
 
   /// Generic secure completion used by MentorScreen (through sendMessage)
   /// and CopilotAIService. Always goes through the authenticated backend.
+  ///
+  /// [mode] selects the SERVER-OWNED system prompt and limits. [system] is
+  /// accepted only so older call sites still compile; it is never sent.
   static Future<String> complete({
-    required String system,
+    @Deprecated('Ignored. The server owns the system prompt; pass a mode.')
+    String? system,
+    String mode = modeMentor,
     required List<Map<String, String>> messages,
     int maxTokens = 1024,
     double? temperature,
@@ -223,8 +206,8 @@ Topics you can help with:
     }
 
     final body = <String, dynamic>{
-      'system': system,
-      'messages': _fitToBudget(system, messages),
+      'mode': mode,
+      'messages': _fitToBudget(messages),
       'max_tokens': maxTokens,
       if (temperature != null) 'temperature': temperature,
     };
@@ -436,14 +419,13 @@ Topics you can help with:
   }
 
   /// Keeps the NEWEST messages that fit the backend's total-size limit
-  /// (system prompt + all messages). Older messages are dropped first; the
-  /// newest message is truncated if it alone is too long. The result always
-  /// starts with a user message.
+  /// (server-owned system prompt + all messages). Older messages are dropped
+  /// first; the newest message is truncated if it alone is too long. The
+  /// result always starts with a user message.
   static List<Map<String, String>> _fitToBudget(
-    String system,
     List<Map<String, String>> messages,
   ) {
-    var budget = _maxTotalChars - system.length;
+    var budget = _maxTotalChars - _serverPromptReserve;
     if (budget < 1000) budget = 1000;
 
     final kept = <Map<String, String>>[];

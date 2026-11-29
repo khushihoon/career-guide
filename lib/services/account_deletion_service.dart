@@ -51,7 +51,13 @@ class AccountDeletionService {
         throw StateError('The server did not confirm account deletion.');
       }
 
-      await _clearLocalUserData();
+      // The account is already deleted on the server. A local cleanup failure
+      // must never leave the user signed in to a deleted account.
+      try {
+        await _clearLocalUserData();
+      } catch (_) {
+        // Best effort: stale local keys are harmless once signed out.
+      }
       await FirebaseAuth.instance.signOut();
     } on FirebaseFunctionsException catch (e) {
       if (e.code == 'failed-precondition' &&

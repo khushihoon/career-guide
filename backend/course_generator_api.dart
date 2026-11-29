@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 import '../lib/data/courses/course_generator_config.dart';
 import '../lib/services/local_course_generator.dart';
 import 'api_security_guard.dart';
+import 'claude_modes.dart';
 import 'firestore_rest_store.dart';
 import 'reward_gateway_core.dart';
 import 'reward_gateway_http_routes.dart';
@@ -534,7 +535,9 @@ class CourseGeneratorApi {
 
   /// Authenticated server-side proxy for Claude. The Flutter app sends only
   /// prompts and conversation messages; ANTHROPIC_API_KEY never leaves server.
-  /// Request: {system?, messages: [{role, content}], max_tokens?, temperature?}
+  /// Request: {mode, messages: [{role, content}], max_tokens?, temperature?}
+  ///   mode is REQUIRED (mentor | copilot_gaps | copilot_roadmap |
+  ///   copilot_goals). Any `system` field is ignored.
   /// Response: {success, content, stopReason, usage}
   static Future<void> _generateClaudeMessage(
       HttpRequest req, Map<String, dynamic> data, String userKey) async {
@@ -542,22 +545,25 @@ class CourseGeneratorApi {
     final key = _envStr('ANTHROPIC_API_KEY');
     if (key.isEmpty) throw const _ClaudeNotConfigured();
 
-    final system = data['system']?.toString() ?? '';
-    if (system.length > 20000) {
-      throw const _BadClaudeRequest('System prompt is too long.');
+    // The system prompt, message shape and output cap are owned by the
+    // server (backend/claude_modes.dart). A client-supplied `system` field is
+    // IGNORED: the endpoint is not a general-purpose Claude proxy.
+    final spec = ClaudeModes.lookup(data['mode']);
+    if (spec == null) {
+      throw const _BadClaudeRequest('mode is required and must be valid.');
     }
 
     final rawMessages = data['messages'];
     if (rawMessages is! List ||
         rawMessages.isEmpty ||
-        rawMessages.length > 40) {
-      throw const _BadClaudeRequest(
-          'messages must contain between 1 and 40 messages.');
+        rawMessages.length > spec.maxMessages) {
+      throw _BadClaudeRequest(
+          'messages must contain between 1 and ${spec.maxMessages} messages.');
     }
 
     final messages = <Map<String, String>>[];
     var hasUserMessage = false;
-    var totalChars = system.length;
+    var totalChars = spec.system.length;
     for (final item in rawMessages) {
       if (item is! Map) {
         throw const _BadClaudeRequest('Each message must be an object.');
@@ -567,7 +573,7 @@ class CourseGeneratorApi {
       if ((role != 'user' && role != 'assistant') ||
           content == null ||
           content.trim().isEmpty ||
-          content.length > 20000) {
+          content.length > spec.maxMessageChars) {
         throw const _BadClaudeRequest('Message role or content is invalid.');
       }
       totalChars += content.length;
@@ -587,12 +593,12 @@ class CourseGeneratorApi {
     }
     // Server-side maximum: larger requests are clamped, not rejected, so the
     // existing client contract keeps working.
-    final cap = _claudeMaxOutputTokens;
+    final cap = _claudeMaxOutputTokens < spec.maxOutputTokens
+        ? _claudeMaxOutputTokens
+        : spec.maxOutputTokens;
     final effectiveTokens = requestedTokens > cap ? cap : requestedTokens;
 
-    final fullSystem = system.trim().isEmpty
-        ? _claudeScopePreamble
-        : '$_claudeScopePreamble\n\n$system';
+    final fullSystem = '$_claudeScopePreamble\n\n${spec.system}';
     final body = <String, dynamic>{
       'model': _claudeModel,
       'max_tokens': effectiveTokens,
@@ -600,7 +606,7 @@ class CourseGeneratorApi {
       'system': fullSystem,
     };
     final temperature = data['temperature'];
-    if (temperature != null) {
+    if (temperature != null && spec.allowTemperature) {
       if (temperature is! num || temperature < 0 || temperature > 1) {
         throw const _BadClaudeRequest('temperature must be between 0 and 1.');
       }
